@@ -482,7 +482,7 @@ class MuseProviderTests(unittest.TestCase):
         result, code = self.run_muse()
         self.assertEqual((result["status"], code), ("uncertain_exit", 1))
         self.settings["providers"]["gemini"] = {"executable": [sys.executable, str(self.fake)],
-                                                   "model": "gemini-3.8-flash-medium"}
+                                                   "model": "gemini-4-hydrogen-medium"}
         runner.write_json(self.config, self.settings)
         gemini = argparse.Namespace(**{**vars(self.args), "provider": "gemini"})
         with mock.patch.object(runner.subprocess, "Popen", side_effect=AssertionError("overlap launched")):
@@ -735,7 +735,7 @@ class MuseProviderTests(unittest.TestCase):
         self.assertEqual((result["status"], result["muse_profile"]), ("completed", "routine"))
 
     def test_profile_rejected_for_non_muse_and_review(self):
-        self.settings["providers"]["gemini"] = {"executable": "agy", "model": "gemini-3.8-flash-medium"}
+        self.settings["providers"]["gemini"] = {"executable": "agy", "model": "gemini-4-hydrogen-medium"}
         self.settings["providers"]["claude"] = {"executable": "claude", "model": "claude-opus-5-5", "effort": "medium"}
         runner.write_json(self.config, self.settings)
         for role, provider in (("implement", "gemini"), ("review", "claude")):

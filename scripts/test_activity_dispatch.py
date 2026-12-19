@@ -202,8 +202,8 @@ class ActivityDispatchTests(unittest.TestCase):
         self.assertEqual(seen, [("muse", None)])
 
     def test_antigravity_review_defaults_and_family_status(self):
-        self.assertEqual(self.config["activities"]["independent_review"][:2], ["agy-opus", "gemini-argon"])
-        for name in ("agy-opus", "agy-opus-high", "agy-sonnet", "agy-sonnet-high", "gemini-argon", "gemini-argon-high"):
+        self.assertEqual(self.config["activities"]["independent_review"][:2], ["agy-opus", "claude-opus"])
+        for name in ("agy-opus", "agy-opus-high", "agy-sonnet", "agy-sonnet-high"):
             provider, effective = runner.effective_activity_provider(self.config, name)
             self.assertEqual(provider, "gemini")
             self.assertTrue(effective["model"].endswith("-" + effective["effort"]))
@@ -214,12 +214,56 @@ class ActivityDispatchTests(unittest.TestCase):
         result, code = runner.activity_status(self.args("independent_review"))
         statuses = {item["profile"]: item["status"] for item in result["routes"]}
         self.assertEqual(code, 0)
-        self.assertEqual(statuses["gemini-flash"], "fallback_required")
-        for profile in ("agy-opus", "gemini-argon", "claude-opus"):
+        for profile in ("gemini-neon", "gemini-hydrogen"):
+            self.assertEqual(statuses[profile], "fallback_required")
+        for profile in ("agy-opus", "claude-opus"):
             self.assertEqual(statuses[profile], "available_to_try")
         status, code = runner.cli_quota_status(self.args(None, provider="gemini"))
         self.assertEqual((code, status["status"]), (20, "fallback_required"))
         self.assertEqual(legacy.read_bytes(), before)
+
+    def test_stale_profiles_are_filtered_by_provider_and_model_from_status_and_dispatch(self):
+        self.config["workflow"]["require_jev_evidence"] = False
+        self.config["profiles"].update({
+            "gemini-flash": {"provider": "gemini", "model": "gemini-4-neon-medium"},
+            "old-flash-alias": {"provider": "gemini", "model": "gemini-3.8-flash-high"},
+            "old-argon-alias": {"provider": "gemini", "model": "gemini-4-argon"},
+            "custom-claude-model": {"provider": "claude", "model": "gemini-4-argon"},
+        })
+        self.config["activities"]["implementation"] = [
+            "old-flash-alias", "gemini-hydrogen", "old-argon-alias", "gemini-flash", "custom-claude-model",
+        ]
+        self.config["activities"]["testing"] = ["old-argon-alias"]
+        runner.write_json(self.config_path, self.config)
+        args = self.args("implementation")
+        status, code = runner.activity_status(args)
+        self.assertEqual(code, 0)
+        self.assertEqual([r["profile"] for r in status["routes"]],
+                         ["gemini-hydrogen", "gemini-flash", "custom-claude-model"])
+        statuses, _ = runner.activity_status(self.args("implementation", provider="gemini"))
+        self.assertEqual([r["profile"] for r in statuses["routes"]], ["gemini-hydrogen", "gemini-flash"])
+
+        with mock.patch.object(runner, "execute") as launch:
+            for name in ("old-flash-alias", "old-argon-alias"):
+                with self.subTest(profile=name):
+                    pinned = self.args("implementation", profile=name)
+                    for entry in (runner.activity_status, runner.dispatch_activity):
+                        with self.assertRaisesRegex(ValueError, "uses retired Gemini model"):
+                            entry(pinned)
+            with self.assertRaisesRegex(ValueError, "No eligible route"):
+                runner.dispatch_activity(self.args("testing", provider="gemini"))
+            with self.assertRaisesRegex(ValueError, "No profiles match"):
+                runner.activity_status(self.args("testing"))
+            launch.assert_not_called()
+
+            launch.side_effect = [({"status": "provider_error", "terminal_established": True}, 1),
+                                  ({"status": "completed"}, 0)]
+            result, code = runner.dispatch_activity(args)
+        self.assertEqual((code, result["selected"]), (0, "gemini-flash"))
+        self.assertEqual([call.args[0].profile for call in launch.call_args_list],
+                         ["gemini-hydrogen", "gemini-flash"])
+        pinned, code = runner.dispatch_activity(self.args("implementation", profile="gemini-flash", dry_run=True))
+        self.assertEqual((code, pinned["result"]["model"]), (0, "gemini-4-neon-medium"))
 
     def configure_offline_antigravity(self, chain, activity="independent_review"):
         helper = self.root / ".gemini/config/agents/framework-reader.md"
@@ -239,7 +283,12 @@ if mode == "auth":
 if mode == "rate":
  print(json.dumps({"status":"ERROR", "error":{"code":"429", "message":"rate limit requests/min"}}), flush=True)
  sys.exit(1)
-if model.startswith("claude-"):
+if (model.startswith("gemini-helium-") and mode == "helium_unavailable"
+    or model.startswith("gemini-4-hydrogen-") and mode == "hydrogen_unavailable"):
+ print(json.dumps({"status":"ERROR", "error":{"code":"MODEL_ERROR", "message":"model not found"}}), flush=True)
+ sys.exit(1)
+if ((model.startswith("claude-") and mode != "helium_quota")
+    or (model.startswith("gemini-helium-") and mode == "helium_quota")):
  message = "Weekly limit reached" if mode == "account" else "Individual quota reached. Resets in 2h."
  print(json.dumps({"status":"ERROR", "error":{"code":"QUOTA_EXHAUSTED", "message":message}}), flush=True)
  sys.exit(1)
@@ -251,14 +300,61 @@ print(json.dumps({"status":"SUCCESS", "response":"offline complete"}), flush=Tru
         self.config["activities"][activity] = chain
         self.config_path.write_text(json.dumps(self.config))
 
-    def test_offline_opus_family_failure_skips_sonnet_then_runs_argon(self):
-        self.configure_offline_antigravity(["agy-opus", "agy-sonnet", "gemini-argon", "gemini-flash"])
+    def test_helium_profile_pins_preserve_reader_and_writer_boundaries(self):
+        self.configure_offline_antigravity(self.config["activities"]["exploration"], "exploration")
+        for activity, profile, effort in (("exploration", "gemini-helium", "medium"),
+                                          ("testing", "gemini-helium", "medium"),
+                                          ("implementation", "gemini-helium-high", "high")):
+            with self.subTest(activity=activity), mock.patch.object(runner.Path, "home", return_value=self.root):
+                result, code = runner.dispatch_activity(self.args(activity, profile=profile, dry_run=True))
+                self.assertEqual((code, result["selected"]), (0, profile), result)
+                cmd = result["result"]["command"]
+                self.assertEqual(cmd[cmd.index("--model") + 1], "gemini-helium-" + effort)
+                self.assertEqual(cmd[cmd.index("--effort") + 1], effort)
+                if activity == "exploration":
+                    self.assertEqual(cmd[cmd.index("--agent") + 1], "framework-reader")
+                    self.assertNotIn("--dangerously-skip-permissions", cmd)
+                else:
+                    self.assertEqual(cmd[cmd.index("--mode") + 1], "accept-edits")
+                    self.assertNotIn("--agent", cmd)
+
+    def test_helium_model_failure_advances_to_hydrogen_without_caching_quota(self):
+        self.configure_offline_antigravity(self.config["activities"]["testing"], "testing")
+        with mock.patch.dict(os.environ, {"OFFLINE_AGY_MODE": "helium_unavailable"}):
+            result, code = runner.dispatch_activity(self.args("testing"))
+        self.assertEqual((code, result["selected"]), (0, "gemini-hydrogen"), result)
+        self.assertEqual((self.root / "launched.txt").read_text().splitlines(),
+                         ["gemini-helium-medium", "gemini-4-hydrogen-medium"])
+        self.assertFalse(list((self.root / "state").glob("*-quota.json")))
+
+    def test_helium_quota_skips_gemini_models_only_and_persists_across_activities(self):
+        self.configure_offline_antigravity(
+            ["gemini-helium", "gemini-hydrogen", "gemini-neon", "agy-sonnet"], "testing")
+        with mock.patch.dict(os.environ, {"OFFLINE_AGY_MODE": "helium_quota"}):
+            result, code = runner.dispatch_activity(self.args("testing"))
+        self.assertEqual((code, result["selected"]), (0, "agy-sonnet"), result)
+        self.assertEqual([a["status"] for a in result["attempts"]], ["fallback_required"] * 3 + ["completed"])
+        cache = self.root / "state/gemini-flash-quota.json"
+        self.assertEqual(runner.read_json(cache)["model"], "gemini-helium-medium")
+        status, _ = runner.activity_status(self.args("implementation", provider="gemini"))
+        for route in status["routes"]:
+            if route["profile"] == "agy-sonnet":
+                self.assertEqual(route["status"], "available_to_try")
+            else:
+                self.assertEqual((route["status"], Path(route["quota_path"])), ("fallback_required", cache))
+        repeat, code = runner.dispatch_activity(self.args("implementation", profile="gemini-helium-high"))
+        self.assertEqual((code, repeat["status"]), (20, "all_routes_unavailable"))
+        self.assertEqual((self.root / "launched.txt").read_text().splitlines(),
+                         ["gemini-helium-medium", "claude-sonnet-5-5-medium"])
+
+    def test_offline_opus_family_failure_skips_sonnet_then_runs_hydrogen(self):
+        self.configure_offline_antigravity(["agy-opus", "agy-sonnet", "gemini-hydrogen", "gemini-neon"])
         with mock.patch.object(runner.Path, "home", return_value=self.root):
             result, code = runner.dispatch_activity(self.args("independent_review"))
-        self.assertEqual((code, result["selected"]), (0, "gemini-argon"), result)
+        self.assertEqual((code, result["selected"]), (0, "gemini-hydrogen"), result)
         self.assertEqual([a["status"] for a in result["attempts"]], ["fallback_required", "fallback_required", "completed"])
         self.assertEqual((self.root / "launched.txt").read_text().splitlines(),
-                         ["claude-opus-5-5-medium", "gemini-4-argon-medium"])
+                         ["claude-opus-5-5-medium", "gemini-4-hydrogen-medium"])
         state, error = runner.quota_state(self.root / "state", "gemini", "claude-sonnet-5-5-high")
         self.assertIsNone(error)
         self.assertEqual(state["model_family"], "claude")
@@ -266,11 +362,11 @@ print(json.dumps({"status":"SUCCESS", "response":"offline complete"}), flush=Tru
         # A subsequent dispatch uses the persisted cache and never launches Claude.
         with mock.patch.object(runner.Path, "home", return_value=self.root):
             repeat, code = runner.dispatch_activity(self.args("independent_review"))
-        self.assertEqual((code, repeat["selected"]), (0, "gemini-argon"))
+        self.assertEqual((code, repeat["selected"]), (0, "gemini-hydrogen"))
         self.assertEqual(len((self.root / "launched.txt").read_text().splitlines()), 3)
 
     def test_offline_account_auth_disabled_and_rate_transitions(self):
-        self.configure_offline_antigravity(["agy-opus", "agy-sonnet", "gemini-argon", "gemini-flash"])
+        self.configure_offline_antigravity(["agy-opus", "agy-sonnet", "gemini-hydrogen", "gemini-neon"])
         for mode in ("account", "auth", "rate", "disabled"):
             with self.subTest(mode=mode):
                 state_dir = self.root / mode
@@ -286,9 +382,9 @@ print(json.dumps({"status":"SUCCESS", "response":"offline complete"}), flush=Tru
                 self.assertEqual({route["status"] for route in statuses["routes"]}, {expected})
 
     def test_offline_unknown_and_timeout_writer_stop_cross_family_fallback(self):
-        self.configure_offline_antigravity(["agy-opus", "gemini-argon"], activity="implementation")
+        self.configure_offline_antigravity(["agy-opus", "gemini-hydrogen"], activity="implementation")
         popen = runner.subprocess.Popen
-        for mode in ("unknown", "timeout", "cancelled"):
+        for mode, expected in (("unknown", "uncertain_exit"), ("timeout", "timeout"), ("cancelled", "cancelled")):
             def cancellable(command, *args, **kwargs):
                 process = popen(command, *args, **kwargs)
                 if mode == "cancelled" and str(self.root / "offline_agy.py") in command:
@@ -303,18 +399,17 @@ print(json.dumps({"status":"SUCCESS", "response":"offline complete"}), flush=Tru
                 state_dir = self.root / mode
                 result, code = runner.dispatch_activity(self.args("implementation", state_dir=str(state_dir)))
                 self.assertEqual((code, result["status"], len(result["attempts"])), (1, "blocked_pending_run", 1), result)
+                self.assertEqual(result["attempts"][0]["status"], expected)
                 pending = Path(result["attempts"][0]["pending_path"])
                 self.assertNotEqual(runner.read_json(pending)["status"], "resolved")
                 self.assertFalse(list(state_dir.glob("*-quota.json")))
-                if mode == "cancelled":
-                    self.assertEqual(result["attempts"][0]["status"], "cancelled")
                 before = pending.read_bytes()
                 again, code = runner.dispatch_activity(self.args("implementation", state_dir=str(state_dir)))
                 self.assertEqual((code, again["status"], len(again["attempts"])), (1, "blocked_pending_run", 1))
                 self.assertEqual(pending.read_bytes(), before)
 
     def test_execution_recheck_observes_family_quota_written_after_preflight(self):
-        self.configure_offline_antigravity(["agy-opus", "gemini-argon"])
+        self.configure_offline_antigravity(["agy-opus", "gemini-hydrogen"])
         execute = runner.execute
         def concurrent_limit(args):
             if args.profile == "agy-opus":
@@ -324,13 +419,13 @@ print(json.dumps({"status":"SUCCESS", "response":"offline complete"}), flush=Tru
             return execute(args)
         with mock.patch.object(runner, "execute", side_effect=concurrent_limit), mock.patch.object(runner.Path, "home", return_value=self.root):
             result, code = runner.dispatch_activity(self.args("independent_review"))
-        self.assertEqual((code, result["selected"]), (0, "gemini-argon"), result)
-        self.assertEqual((self.root / "launched.txt").read_text().splitlines(), ["gemini-4-argon-medium"])
+        self.assertEqual((code, result["selected"]), (0, "gemini-hydrogen"), result)
+        self.assertEqual((self.root / "launched.txt").read_text().splitlines(), ["gemini-4-hydrogen-medium"])
         first = runner.read_json(Path(result["attempts"][0]["logs"]) / "result.json")
         self.assertTrue(first["cached"])
 
     def test_execution_recheck_account_corruption_and_disable_allow_other_provider(self):
-        self.configure_offline_antigravity(["agy-opus", "gemini-argon", "claude-opus"])
+        self.configure_offline_antigravity(["agy-opus", "gemini-hydrogen", "claude-opus"])
         execute = runner.execute
         for mode in ("account", "corrupt", "disabled"):
             with self.subTest(mode=mode):
@@ -355,16 +450,20 @@ print(json.dumps({"status":"SUCCESS", "response":"offline complete"}), flush=Tru
                 self.assertEqual((code, result.get("selected")), (0, "claude-opus"), result)
                 self.assertFalse((self.root / "launched.txt").exists())
 
-    def test_expired_argon_family_allows_probe_and_keeps_evidence(self):
-        self.configure_offline_antigravity(["gemini-argon"])
-        path = self.root / "state/gemini-argon-quota.json"
-        runner.write_json(path, {"model": "gemini-4-argon-low", "retry_at": time.time()-1,
-                                 "error": {"message": "Individual quota reached. Resets in 2h."}})
-        before = path.read_bytes()
+    def test_expired_flash_family_allows_probe_while_active_argon_evidence_is_preserved(self):
+        self.configure_offline_antigravity(["gemini-hydrogen", "gemini-neon"])
+        error = {"message": "Individual quota reached. Resets in 2h."}
+        flash = self.root / "state/gemini-flash-quota.json"
+        argon = self.root / "state/gemini-argon-quota.json"
+        runner.write_json(flash, {"model": "gemini-3.8-flash-high", "retry_at": time.time()-1, "error": error})
+        runner.write_json(argon, {"model": "gemini-4-argon-low", "retry_at": time.time()+7200, "error": error})
+        before = (flash.read_bytes(), argon.read_bytes())
+        status, _ = runner.activity_status(self.args("independent_review"))
+        self.assertEqual([route["status"] for route in status["routes"]], ["available_to_try"] * 2)
         with mock.patch.object(runner.Path, "home", return_value=self.root):
             result, code = runner.dispatch_activity(self.args("independent_review"))
-        self.assertEqual((code, result.get("selected")), (0, "gemini-argon"), result)
-        self.assertEqual(path.read_bytes(), before)
+        self.assertEqual((code, result.get("selected")), (0, "gemini-hydrogen"), result)
+        self.assertEqual((flash.read_bytes(), argon.read_bytes()), before)
 
     def test_antigravity_review_diversity_and_high_reason_are_preserved(self):
         task = json.loads(self.task_path.read_text())
@@ -374,14 +473,14 @@ print(json.dumps({"status":"SUCCESS", "response":"offline complete"}), flush=Tru
             result, code = runner.dispatch_activity(self.args("independent_review"))
         self.assertEqual((code, result.get("selected")), (0, "claude-opus"))
         self.assertFalse(result["same_provider_review"])
-        self.config["activities"]["independent_review"] = ["agy-opus-high", "gemini-argon", "claude-opus"]
+        self.config["activities"]["independent_review"] = ["agy-opus-high", "gemini-neon", "claude-opus"]
         self.config_path.write_text(json.dumps(self.config))
         task["review"]["author_provider"] = "claude"
         self.task_path.write_text(json.dumps(task))
         with mock.patch.object(runner, "execute", return_value=({"status": "completed"}, 0)):
             result, code = runner.dispatch_activity(self.args("independent_review"))
         self.assertEqual(result["attempts"][0]["status"], "review_reason_required")
-        self.assertEqual(result.get("selected"), "gemini-argon")
+        self.assertEqual(result.get("selected"), "gemini-neon")
         with self.assertRaisesRegex(ValueError, "review-reason"):
             runner.dispatch_activity(self.args("security_review"))
 
@@ -442,9 +541,9 @@ print(json.dumps({"status":"SUCCESS", "response":"offline complete"}), flush=Tru
     def test_legacy_activity_flags_and_direct_role_mismatch_never_launch(self):
         base = ["provider_runner.py", "review", "--workspace", str(self.root), "--task-file", str(self.task_path),
                 "--config", str(self.config_path), "--provider", "gemini", "--activity", "implementation",
-                "--profile", "gemini-flash"]
-        for role, activity, profile in (("review", "implementation", "gemini-flash"),
-                                        ("implement", "planning", "gemini-flash")):
+                "--profile", "gemini-hydrogen"]
+        for role, activity, profile in (("review", "implementation", "gemini-hydrogen"),
+                                        ("implement", "planning", "gemini-hydrogen-high")):
             argv = base.copy()
             argv[1], argv[-3], argv[-1] = role, activity, profile
             with (mock.patch.object(runner.sys, "argv", argv),
@@ -454,9 +553,9 @@ print(json.dumps({"status":"SUCCESS", "response":"offline complete"}), flush=Tru
                 launch.assert_not_called()
         with mock.patch.object(runner.subprocess, "Popen") as launch:
             with self.assertRaisesRegex(ValueError, "mismatch"):
-                runner.execute(self.args("implementation", role="review", provider="gemini", profile="gemini-flash"))
+                runner.execute(self.args("implementation", role="review", provider="gemini", profile="gemini-hydrogen"))
             with self.assertRaisesRegex(ValueError, "mismatch"):
-                runner.execute(self.args("planning", role="review", provider="claude", profile="gemini-flash"))
+                runner.execute(self.args("planning", role="review", provider="claude", profile="gemini-hydrogen-high"))
             launch.assert_not_called()
         argv = ["provider_runner.py", "implement", "--workspace", str(self.root), "--task-file", str(self.task_path),
                 "--config", str(self.config_path), "--parent-run-id", "12345678-1234-1234-1234-123456789abc"]
@@ -599,7 +698,7 @@ if mode == "failure": sys.exit(1)
             self.config["providers"][provider].update(executable=[sys.executable, str(fake)],
                                                       heartbeat_seconds=0)
         self.config_path.write_text(json.dumps(self.config))
-        for provider, profile in (("gemini", "gemini-flash"), ("muse", "muse-wonder")):
+        for provider, profile in (("gemini", "gemini-hydrogen"), ("muse", "muse-wonder")):
             for mode, expected in (("success", "completed"), ("failure", "provider_error"),
                                    ("partial", "uncertain_exit")):
                 with self.subTest(provider=provider, mode=mode), mock.patch.dict(os.environ, {
@@ -943,7 +1042,8 @@ if os.environ["FAKE_PARENT_MODE"] == "failed":
 
     def test_structured_thinking_activity_routes_and_capabilities(self):
         chain = runner.activity_routes(self.config, "structured_thinking")
-        self.assertEqual(chain, ["claude-sonnet", "agy-sonnet", "openai-sol", "gemini-flash", "muse-wonder"])
+        self.assertEqual(chain, ["claude-sonnet", "agy-sonnet", "openai-sol", "gemini-neon-high",
+                                 "gemini-hydrogen", "muse-wonder"])
         self.assertIn("structured_thinking", runner.READ_ACTIVITIES)
         self.assertNotIn("structured_thinking", runner.WRITE_ACTIVITIES)
 
@@ -1040,7 +1140,7 @@ if os.environ["FAKE_PARENT_MODE"] == "failed":
         helper = self.root / ".gemini" / "config" / "agents" / "framework-reader.md"
         helper.parent.mkdir(parents=True)
         helper.write_bytes((ROOT / "agents/framework-reader.md").read_bytes())
-        for name in ("openai-sol", "claude-opus", "muse-full", "gemini-flash"):
+        for name in ("openai-sol", "claude-opus", "muse-full", "gemini-hydrogen"):
             provider_name, provider = runner.effective_activity_provider(self.config, name)
             # Command construction must not discover the operator's installed CLI.
             provider["executable"] = [sys.executable]
@@ -1544,38 +1644,92 @@ if os.environ["FAKE_PARENT_MODE"] == "failed":
                 self.assertEqual(len(result['attempts']),1)
                 self.assertFalse((self.root/'state'/'inception-quota.json').exists())
 
-    def test_hydrogen_model_unavailable_falls_through_to_flash_success(self):
-        """Authoritative terminal model failure on Hydrogen falls through to Flash."""
-        launches = []
-        def fake_execute(args):
-            launches.append(args.profile)
-            if args.profile == "gemini-hydrogen":
-                return {
-                    "status": "provider_error",
-                    "terminal_established": True,
-                    "error": "model gemini-4-hydrogen-medium is unavailable",
-                    "logs": "hydrogen-model-fail"
-                }, 1
-            if args.profile == "gemini-flash":
-                return {"status": "completed", "logs": "flash-ok"}, 0
-            raise AssertionError(f"Unexpected launch: {args.profile}")
+    def test_every_host_activity_honors_remaining_priorities_and_hydrogen_transitions(self):
+        from install import HOSTS, load_routing_example
 
-        with mock.patch.object(runner, "execute", side_effect=fake_execute), \
-             mock.patch.object(runner, "quota_state", return_value=(None, None)):
+        # Disable author-provider reordering to assert the packaged order itself.
+        task = runner.read_json(self.task_path)
+        task.pop('review')
+        task['allow_delegation'] = True  # Orchestration eligibility only; execute is mocked below.
+        runner.write_json(self.task_path, task)
+        for host in ('codex', 'claude'):
+            config = load_routing_example(ROOT, HOSTS[host].get('routing_overlay'))
+            runner.write_json(self.config_path, config)
+            for activity, chain in config['activities'].items():
+                hydrogen = next(p for p in chain if p in ('gemini-hydrogen', 'gemini-hydrogen-high'))
+                through_hydrogen = chain[:chain.index(hydrogen) + 1]
+                remaining = chain[len(through_hydrogen):]
+                self.assertEqual(runner.activity_routes(config, activity), chain)
+                for outcome in ('prior_success', 'hydrogen_success', 'model_error', 'quota', 'timeout',
+                                'cancelled', 'uncertain_exit', 'unresolved_writer'):
+                    if outcome == 'prior_success' and chain[0] == hydrogen:
+                        continue
+                    with self.subTest(host=host, activity=activity, outcome=outcome):
+                        launches = []
+
+                        def execute(args):
+                            launches.append(args.profile)
+                            if outcome == 'prior_success' or (outcome == 'model_error' and args.profile in remaining):
+                                return {'status': 'completed'}, 0
+                            if args.profile == hydrogen:
+                                if outcome == 'hydrogen_success':
+                                    return {'status': 'completed'}, 0
+                                if outcome == 'quota':
+                                    return {'status': 'fallback_required'}, 20
+                                if outcome in ('timeout', 'cancelled', 'uncertain_exit'):
+                                    return {'status': outcome, 'fallback_authorized': False}, 1
+                                if outcome == 'unresolved_writer':
+                                    return {'status': 'provider_error', 'terminal_established': False}, 1
+                            return {'status': 'provider_error', 'terminal_established': True}, 1
+
+                        with mock.patch.object(runner, 'execute', side_effect=execute), \
+                             mock.patch.object(runner, 'quota_state', return_value=(None, None)):
+                            review_reason = ('Exercise every packaged review route offline'
+                                             if activity in ('independent_review', 'security_review', 'deep_review')
+                                             else None)
+                            result, code = runner.dispatch_activity(self.args(activity, review_reason=review_reason))
+                        if outcome == 'prior_success':
+                            self.assertEqual((code, result['selected']), (0, chain[0]))
+                            self.assertEqual(launches, chain[:1])
+                        elif outcome == 'model_error':
+                            if remaining:
+                                self.assertEqual((code, result['selected']), (0, remaining[0]))
+                            else:
+                                self.assertEqual((code, result['status']), (20, 'all_routes_unavailable'))
+                            self.assertEqual(launches, through_hydrogen + remaining[:1])
+                        elif outcome == 'hydrogen_success':
+                            self.assertEqual((code, result['selected']), (0, hydrogen))
+                            self.assertEqual(launches, through_hydrogen)
+                        elif outcome == 'quota':
+                            self.assertEqual((code, result['status']), (20, 'all_routes_unavailable'))
+                            skipped = [p for p in remaining if config['profiles'][p]['provider'] == 'gemini']
+                            self.assertEqual(launches, through_hydrogen + [p for p in remaining if p not in skipped])
+                            self.assertEqual([a['profile'] for a in result['attempts']
+                                              if a['status'] == 'skipped_account_block'], skipped)
+                        else:
+                            self.assertEqual((code, result['status']), (1, 'blocked_pending_run'))
+                            self.assertEqual(launches, through_hydrogen)
+
+    def test_settled_hydrogen_model_error_releases_writer_for_neon(self):
+        self.configure_offline_antigravity(["gemini-hydrogen", "gemini-neon"], "implementation")
+        with mock.patch.dict(os.environ, {"OFFLINE_AGY_MODE": "hydrogen_unavailable"}):
             result, code = runner.dispatch_activity(self.args("implementation"))
 
-        self.assertEqual(code, 0)
-        self.assertEqual(result["status"], "completed")
-        self.assertEqual(result["selected"], "gemini-flash")
-        self.assertEqual(launches, ["gemini-hydrogen", "gemini-flash"])
-        self.assertEqual(result["attempts"][0]["profile"], "gemini-hydrogen")
-        self.assertEqual(result["attempts"][0]["status"], "provider_error")
-        self.assertEqual(result["attempts"][1]["profile"], "gemini-flash")
-        self.assertEqual(result["attempts"][1]["status"], "completed")
-        self.assertFalse((Path(self.args("implementation").state_dir) / "gemini-quota.json").exists())
+        self.assertEqual((code, result["selected"]), (0, "gemini-neon"), result)
+        self.assertEqual((self.root / "launched.txt").read_text().splitlines(),
+                         ["gemini-4-hydrogen-medium", "gemini-4-neon-medium"])
+        first, second = result["attempts"]
+        self.assertEqual((first["status"], second["status"]), ("provider_error", "completed"))
+        evidence = runner.read_json(Path(first["logs"]) / "result.json")
+        self.assertTrue(evidence["terminal_established"])
+        self.assertIn("MODEL_ERROR", evidence["error_codes"])
+        self.assertIn("model not found", evidence["error"])
+        for attempt in (first, second):
+            pending = runner.read_json(Path(attempt["pending_path"]))
+            self.assertEqual((pending["status"], pending["owned_paths"]), ("resolved", ["src"]))
+        self.assertFalse(list((self.root / "state").glob("*-quota.json")))
 
-    def test_active_cached_gemini_quota_blocks_both_hydrogen_and_flash(self):
-        """Active cached Gemini quota blocks Hydrogen and Flash without launching either."""
+    def test_active_cached_gemini_account_quota_skips_other_profiles_and_launches_muse(self):
         state_dir = Path(self.args("implementation").state_dir)
         state_dir.mkdir(parents=True, exist_ok=True)
         quota_file = state_dir / "gemini-quota.json"
@@ -1594,14 +1748,16 @@ if os.environ["FAKE_PARENT_MODE"] == "failed":
         self.assertEqual(code, 0)
         self.assertEqual(result["selected"], "muse-wonder")
         self.assertEqual(launches, ["muse-wonder"])
-        self.assertEqual(result["attempts"][0]["profile"], "gemini-hydrogen")
-        self.assertEqual(result["attempts"][0]["status"], "fallback_required")
-        self.assertEqual(result["attempts"][1]["profile"], "gemini-flash")
-        self.assertEqual(result["attempts"][1]["status"], "skipped_account_block")
+        self.assertEqual([(a["profile"], a["status"]) for a in result["attempts"]], [
+            ("gemini-hydrogen", "fallback_required"),
+            ("agy-sonnet", "skipped_account_block"),
+            ("muse-wonder", "completed"),
+        ])
         self.assertEqual(quota_file.read_bytes(), initial_bytes)
 
-    def test_hydrogen_confirmed_quota_skips_same_provider_flash_and_launches_next_provider(self):
-        """Confirmed quota during Hydrogen run skips same-provider Flash and advances to Muse."""
+    def test_hydrogen_confirmed_account_quota_skips_sibling_families_and_launches_muse(self):
+        self.config["activities"]["implementation"] = ["gemini-hydrogen", "gemini-neon", "agy-sonnet", "muse-wonder"]
+        runner.write_json(self.config_path, self.config)
         launches = []
         def fake_execute(args):
             launches.append(args.profile)
@@ -1622,34 +1778,31 @@ if os.environ["FAKE_PARENT_MODE"] == "failed":
         self.assertEqual(code, 0)
         self.assertEqual(result["selected"], "muse-wonder")
         self.assertEqual(launches, ["gemini-hydrogen", "muse-wonder"])
-        self.assertEqual(result["attempts"][0]["profile"], "gemini-hydrogen")
-        self.assertEqual(result["attempts"][0]["status"], "fallback_required")
-        self.assertEqual(result["attempts"][1]["profile"], "gemini-flash")
-        self.assertEqual(result["attempts"][1]["status"], "skipped_account_block")
         self.assertEqual([(a["profile"], a["status"]) for a in result["attempts"]], [
             ("gemini-hydrogen", "fallback_required"),
-            ("gemini-flash", "skipped_account_block"),
+            ("gemini-neon", "skipped_account_block"),
             ("agy-sonnet", "skipped_account_block"),
             ("muse-wonder", "completed"),
         ])
 
     def test_unknown_or_generic_gemini_quota_remains_account_wide(self):
-        """Gemini quota is account-wide; neither profile uses an independent allowance pool."""
+        """An account record overrides all Gemini family allowances."""
         state_dir = Path(self.args("implementation").state_dir)
         state_dir.mkdir(parents=True, exist_ok=True)
 
         # 1. Effective provider for both profiles is gemini
         p1, eff1 = runner.effective_activity_provider(self.config, "gemini-hydrogen")
-        p2, eff2 = runner.effective_activity_provider(self.config, "gemini-flash")
+        p2, eff2 = runner.effective_activity_provider(self.config, "gemini-neon")
         self.assertEqual((p1, eff1["model"], eff1["effort"]), ("gemini", "gemini-4-hydrogen-medium", "medium"))
-        self.assertEqual((p2, eff2["model"], eff2["effort"]), ("gemini", "gemini-3.8-flash-medium", "medium"))
+        self.assertEqual((p2, eff2["model"], eff2["effort"]), ("gemini", "gemini-4-neon-medium", "medium"))
 
         # 2. Activity status shows both routing through gemini-quota.json
         status_res, code = runner.activity_status(self.args("implementation"))
         self.assertEqual(code, 0)
         gemini_routes = [r for r in status_res["routes"] if r["provider"] == "gemini"]
         self.assertEqual({r["profile"] for r in gemini_routes},
-                         {"gemini-hydrogen", "gemini-flash", "agy-sonnet", "gemini-argon"})
+                         {"gemini-hydrogen", "agy-sonnet", "gemini-neon-orchestrator",
+                          "gemini-neon", "gemini-helium-high"})
         self.assertTrue(gemini_routes[0]["quota_path"].endswith("gemini-quota.json"))
 
         # 3. Setting quota on gemini provider blocks both
@@ -1666,28 +1819,54 @@ if os.environ["FAKE_PARENT_MODE"] == "failed":
         self.assertFalse((state_dir / "hydrogen-quota.json").exists())
         self.assertFalse((state_dir / "gemini-hydrogen-quota.json").exists())
 
-    def test_unresolved_writer_or_timeout_on_hydrogen_stops_before_flash(self):
-        """Unresolved writer, uncertain exit, or timeout on Hydrogen prevents Flash launch."""
+    def test_unresolved_writer_or_timeout_stops_before_next_gemini_model(self):
+        """Uncertain Helium or Hydrogen completion must not start another writer."""
         for failure in [
             {"status": "uncertain_exit", "fallback_authorized": False},
             {"status": "timeout", "fallback_authorized": False},
             {"status": "cancelled", "fallback_authorized": False},
             {"status": "provider_error", "terminal_established": False, "error": "broken stream"}
         ]:
-            with self.subTest(failure_status=failure.get("status")):
-                launches = []
-                def fake_execute(args):
-                    launches.append(args.profile)
-                    return dict(failure), 1
-
-                with mock.patch.object(runner, "execute", side_effect=fake_execute), \
+            for activity, first in (("implementation", "gemini-hydrogen"), ("testing", "gemini-helium")):
+                with self.subTest(activity=activity, failure=failure["status"]), \
+                     mock.patch.object(runner, "execute", return_value=(dict(failure), 1)) as launch, \
                      mock.patch.object(runner, "quota_state", return_value=(None, None)):
-                    result, code = runner.dispatch_activity(self.args("implementation"))
+                    result, code = runner.dispatch_activity(self.args(activity))
+                    self.assertEqual((code, result["status"]), (1, "blocked_pending_run"))
+                    launch.assert_called_once()
+                    self.assertEqual(launch.call_args.args[0].profile, first)
+                    self.assertEqual(len(result["attempts"]), 1)
 
-                self.assertEqual(code, 1)
-                self.assertEqual(result["status"], "blocked_pending_run")
-                self.assertEqual(launches, ["gemini-hydrogen"])
-                self.assertEqual(len(result["attempts"]), 1)
+    def test_neon_profiles_and_orchestrator_implementation_tail_dispatch(self):
+        """Neon standalone and orchestrator profiles resolve cleanly and orchestrator pins in implementation activities only."""
+        self.assertEqual(runner.effective_activity_provider(self.config, "gemini-neon")[1]["model"],
+                         "gemini-4-neon-medium")
+        self.assertEqual(runner.effective_activity_provider(self.config, "gemini-neon")[1]["effort"], "medium")
+        self.assertEqual(runner.effective_activity_provider(self.config, "gemini-neon-high")[1]["model"],
+                         "gemini-4-neon-high")
+        self.assertEqual(runner.effective_activity_provider(self.config, "gemini-neon-high")[1]["effort"], "high")
+        orch_provider, orch_effective = runner.effective_activity_provider(self.config, "gemini-neon-orchestrator")
+        self.assertEqual((orch_provider, orch_effective["model"], orch_effective["effort"]),
+                         ("gemini", "gemini-pro-orchestrator-neon", None))
+        self.assertNotIn("effort", self.config["profiles"]["gemini-neon-orchestrator"])
+
+        self.config["workflow"]["require_jev_evidence"] = False
+        runner.write_json(self.config_path, self.config)
+        for activity in ("implementation", "implementation_complex", "implementation_long_horizon"):
+            with self.subTest(activity=activity):
+                with mock.patch.object(runner, "execute",
+                                       return_value=({"status": "completed", "logs": "ok"}, 0)) as launch, \
+                     mock.patch.object(runner, "quota_state", return_value=(None, None)):
+                    result, code = runner.dispatch_activity(
+                        self.args(activity, profile="gemini-neon-orchestrator"))
+                self.assertEqual((code, result["selected"]), (0, "gemini-neon-orchestrator"))
+                self.assertEqual(launch.call_args[0][0].profile, "gemini-neon-orchestrator")
+        for activity in ("planning", "exploration", "independent_review"):
+            with self.subTest(rejected_activity=activity):
+                bad = copy.deepcopy(self.config)
+                bad["activities"][activity].append("gemini-neon-orchestrator")
+                with self.assertRaisesRegex(ValueError, "not allowed"):
+                    runner.activity_routes(bad, activity)
 
 
 class AtomicStateWriteTests(unittest.TestCase):

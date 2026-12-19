@@ -4,64 +4,80 @@
       "claude-opus",
       "muse-full",
       "openai-sol",
-      "gemini-flash"
+      "gemini-neon-high",
+      "gemini-hydrogen"
     ],
     "planning": [
+      "gemini-neon-high",
       "claude-opus",
       "muse-full",
       "openai-sol",
-      "gemini-flash-high"
+      "gemini-hydrogen-high"
     ],
     "exploration": [
-      "gemini-flash",
+      "gemini-helium",
+      "gemini-hydrogen",
       "muse-wonder",
       "claude-haiku",
-      "openai-luna"
+      "openai-luna",
+      "gemini-neon"
     ],
     "implementation": [
       "gemini-hydrogen",
-      "gemini-flash",
       "muse-wonder",
       "claude-sonnet",
-      "openai-luna"
+      "openai-luna",
+      "gemini-neon-orchestrator",
+      "gemini-neon",
+      "gemini-helium-high"
     ],
     "implementation_complex": [
       "muse-full",
+      "gemini-neon-high",
       "claude-opus",
       "openai-sol-high",
       "claude-sonnet-high",
-      "gemini-flash-high"
+      "gemini-hydrogen-high",
+      "gemini-neon-orchestrator"
     ],
     "implementation_long_horizon": [
       "muse-full",
       "claude-opus",
+      "gemini-neon-high",
       "openai-sol-high",
       "claude-sonnet-high",
-      "gemini-flash-high"
+      "gemini-hydrogen-high",
+      "gemini-neon-orchestrator"
     ],
     "test_design": [
       "muse-full",
+      "gemini-neon-high",
       "claude-sonnet",
       "openai-sol",
-      "gemini-flash-high"
+      "gemini-hydrogen-high"
     ],
     "testing": [
-      "gemini-flash",
+      "gemini-helium",
+      "gemini-hydrogen",
       "muse-wonder",
       "claude-sonnet",
-      "openai-luna"
+      "openai-luna",
+      "gemini-neon"
     ],
     "verification": [
-      "gemini-flash",
+      "gemini-helium",
+      "gemini-hydrogen",
       "muse-wonder",
       "claude-haiku",
-      "openai-luna"
+      "openai-luna",
+      "gemini-neon"
     ],
     "independent_review": [
       "openai-sol",
       "muse-full",
       "claude-opus",
-      "gemini-flash-high",
+      "gemini-neon",
+      "gemini-hydrogen-high",
       "claude-sonnet",
       "muse-wonder"
     ],
@@ -69,38 +85,45 @@
       "openai-sol-high",
       "claude-opus-high",
       "muse-full-high",
-      "gemini-flash-high"
+      "gemini-neon-high",
+      "gemini-hydrogen-high"
     ],
     "refactor_audit": [
-      "gemini-flash",
+      "gemini-hydrogen",
+      "gemini-neon",
       "muse-wonder",
       "openai-luna",
       "claude-sonnet"
     ],
     "documentation": [
-      "gemini-flash",
+      "gemini-helium",
+      "gemini-hydrogen",
       "muse-wonder",
       "claude-haiku",
-      "openai-luna"
+      "openai-luna",
+      "gemini-neon"
     ],
     "docs_research": [
-      "gemini-flash",
+      "gemini-hydrogen",
       "claude-haiku",
       "muse-wonder",
-      "openai-luna"
+      "openai-luna",
+      "gemini-neon"
     ],
     "deep_review": [
       "claude-opus-high",
       "openai-astra",
       "muse-full-high",
       "openai-sol-high",
-      "gemini-flash-high"
+      "gemini-neon-high",
+      "gemini-hydrogen-high"
     ],
     "structured_thinking": [
       "claude-sonnet",
       "agy-sonnet",
       "openai-sol",
-      "gemini-flash",
+      "gemini-neon-high",
+      "gemini-hydrogen",
       "muse-wonder"
     ]
   }

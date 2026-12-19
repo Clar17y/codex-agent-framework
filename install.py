@@ -13,7 +13,12 @@ import stat
 import sys
 import uuid
 
-from scripts.provider_runner import validate_activity_registry
+from scripts.provider_runner import (
+    GEMINI_IMPLEMENT_MODEL,
+    default_activity_effort,
+    retired_antigravity_model,
+    validate_activity_registry,
+)
 
 BEGIN_MARKER = '<!-- BEGIN CODEX MULTI-PROVIDER FRAMEWORK -->'
 END_MARKER = '<!-- END CODEX MULTI-PROVIDER FRAMEWORK -->'
@@ -33,6 +38,7 @@ SHARED_SKILLS = ('jev-search', 'jev-review')
 ROOT_PLACEHOLDERS = ('{{CODEX_ROOT}}', '{{CLAUDE_ROOT}}')
 MANIFEST = 'agent-framework/install-manifest.json'
 ROUTING_EXAMPLE = 'routing.example.json'
+ROUTING_VERSION = 19
 HOSTS = {
     # Codex keeps its historical layout and behaviour byte for byte.
     'codex': {'label': 'Codex', 'env': 'CODEX_HOME', 'default_dir': '.codex',
@@ -269,6 +275,95 @@ CLAUDE_PRE_HYDROGEN_DEFAULTS = {'orchestration': ['claude-opus', 'muse-full', 'o
  'docs_research': ['gemini-flash', 'claude-haiku', 'muse-wonder', 'openai-luna'],
  'deep_review': ['claude-opus-high', 'openai-astra', 'muse-full-high', 'openai-sol-high', 'gemini-flash-high']}
 
+
+# The v13 Claude overlay added the same structured-thinking order as Codex.
+CLAUDE_V13_ACTIVITY_DEFAULTS = {
+    **CLAUDE_PRE_HYDROGEN_DEFAULTS,
+    'structured_thinking': V13_ACTIVITY_DEFAULTS['structured_thinking'],
+}
+# v15 retained each host's v13 priorities and added Hydrogen for implementation.
+V15_ACTIVITY_DEFAULTS = copy.deepcopy(V13_ACTIVITY_DEFAULTS)
+V15_ACTIVITY_DEFAULTS['implementation'].insert(0, 'gemini-hydrogen')
+CLAUDE_V15_ACTIVITY_DEFAULTS = copy.deepcopy(CLAUDE_V13_ACTIVITY_DEFAULTS)
+CLAUDE_V15_ACTIVITY_DEFAULTS['implementation'].insert(0, 'gemini-hydrogen')
+
+def _v16_activity_defaults(v15):
+    """Reconstruct the released v16 routes from the frozen v15 routes."""
+    hydrogen = {'gemini-flash': 'gemini-hydrogen', 'gemini-flash-high': 'gemini-hydrogen-high'}
+    result = {}
+    for activity, previous in v15.items():
+        chain = []
+        for profile in previous:
+            preferred = hydrogen.get(profile)
+            if preferred and preferred not in previous:
+                chain.append(preferred)
+            chain.append(profile)
+        result[activity] = chain
+    return result
+
+
+V16_ACTIVITY_DEFAULTS = _v16_activity_defaults(V15_ACTIVITY_DEFAULTS)
+CLAUDE_V16_ACTIVITY_DEFAULTS = _v16_activity_defaults(CLAUDE_V15_ACTIVITY_DEFAULTS)
+
+
+def _v17_activity_defaults(v16):
+    """Reconstruct the released Neon routes from each host's v16 priorities."""
+    result = copy.deepcopy(v16)
+    high_slots = {
+        'planning': 0,
+        'implementation_complex': 1,
+        'test_design': 1,
+        'implementation_long_horizon': 2,
+    }
+    for name, chain in result.items():
+        if name in high_slots:
+            chain.insert(high_slots[name], 'gemini-neon-high')
+        elif name in ('orchestration', 'structured_thinking', 'independent_review',
+                      'security_review', 'deep_review'):
+            hydrogen = next(profile for profile in chain
+                            if profile in ('gemini-hydrogen', 'gemini-hydrogen-high'))
+            neon = 'gemini-neon' if name == 'independent_review' else 'gemini-neon-high'
+            chain.insert(chain.index(hydrogen), neon)
+        elif name == 'refactor_audit':
+            chain.insert(2 if chain[0] == 'gemini-hydrogen' else 1, 'gemini-neon')
+        else:
+            chain.append('gemini-neon')
+    result['implementation'].insert(-1, 'gemini-neon-orchestrator')
+    for name in ('implementation_complex', 'implementation_long_horizon'):
+        result[name].append('gemini-neon-orchestrator')
+    return result
+
+
+V17_ACTIVITY_DEFAULTS = _v17_activity_defaults(V16_ACTIVITY_DEFAULTS)
+CLAUDE_V17_ACTIVITY_DEFAULTS = _v17_activity_defaults(CLAUDE_V16_ACTIVITY_DEFAULTS)
+
+
+def _v18_activity_defaults(v17):
+    """Reconstruct the last packaged routes that included Flash and Argon."""
+    result = copy.deepcopy(v17)
+    for name in ('exploration', 'testing', 'verification', 'documentation'):
+        chain = result[name]
+        chain.insert(chain.index('gemini-hydrogen'), 'gemini-helium')
+    result['implementation'].append('gemini-helium-high')
+    return result
+
+
+V18_ACTIVITY_DEFAULTS = _v18_activity_defaults(V17_ACTIVITY_DEFAULTS)
+CLAUDE_V18_ACTIVITY_DEFAULTS = _v18_activity_defaults(CLAUDE_V17_ACTIVITY_DEFAULTS)
+LEGACY_GEMINI_MODEL = 'gemini-3.8-flash-medium'
+RETIRED_GEMINI_PROFILES = {
+    'gemini-flash': {'provider': 'gemini', 'model': LEGACY_GEMINI_MODEL, 'effort': 'medium'},
+    'gemini-flash-high': {'provider': 'gemini', 'model': 'gemini-3.8-flash-high', 'effort': 'high'},
+    'gemini-argon': {'provider': 'gemini', 'model': 'gemini-4-argon-medium', 'effort': 'medium'},
+    'gemini-argon-high': {'provider': 'gemini', 'model': 'gemini-4-argon-high', 'effort': 'high'},
+}
+
+
+def retired_gemini_profile(profile):
+    return (isinstance(profile, dict) and profile.get('provider') == 'gemini' and
+            retired_antigravity_model(profile.get('model')))
+
+
 def migrate_activity_defaults(config, example, target_version, *, claude_host=False):
     """Promote only recognized packaged chains with untouched relevant selections.
 
@@ -277,17 +372,24 @@ def migrate_activity_defaults(config, example, target_version, *, claude_host=Fa
     Legacy Gemini pins remain authoritative for routine implementation as well.
     """
     profiles, activities = config['profiles'], config['activities']
-    defaults, replacements = example['profiles'], example['activities']
+    defaults = {**RETIRED_GEMINI_PROFILES, **example['profiles']}
     previous = (CLAUDE_PRE_HYDROGEN_DEFAULTS if claude_host else V12_ACTIVITY_DEFAULTS)
-    accumulated = (CLAUDE_PRE_HYDROGEN_DEFAULTS if claude_host else V13_ACTIVITY_DEFAULTS)
+    accumulated = CLAUDE_V13_ACTIVITY_DEFAULTS if claude_host else V13_ACTIVITY_DEFAULTS
+    v17 = CLAUDE_V17_ACTIVITY_DEFAULTS if claude_host else V17_ACTIVITY_DEFAULTS
+    v18 = CLAUDE_V18_ACTIVITY_DEFAULTS if claude_host else V18_ACTIVITY_DEFAULTS
     hydrogen = copy.deepcopy(previous)
     hydrogen['implementation'] = ['gemini-hydrogen', *previous['implementation']]
     # v14 released the v12 priorities with Hydrogen added; v13 was the
     # accumulated Antigravity snapshot. A lookalike from another version is
     # an operator choice, not evidence of an untouched package.
-    snapshot = (accumulated if target_version == 13 else
-                hydrogen if target_version == 14 else
-                previous if target_version < 13 else replacements)
+    historical = {
+        13: accumulated,
+        14: hydrogen,
+        15: CLAUDE_V15_ACTIVITY_DEFAULTS if claude_host else V15_ACTIVITY_DEFAULTS,
+        16: CLAUDE_V16_ACTIVITY_DEFAULTS if claude_host else V16_ACTIVITY_DEFAULTS,
+    }
+    # v17 is the conservative baseline for inferring missing chains in newer files.
+    snapshot = historical.get(target_version, previous if target_version < 13 else v17)
 
     def unchanged(name):
         if name not in profiles:
@@ -295,10 +397,11 @@ def migrate_activity_defaults(config, example, target_version, *, claude_host=Fa
         saved = profiles[name]
         if not isinstance(saved, dict) or name not in defaults:
             return False
-        # Explicit enabled:true and omitted medium effort are equivalent to
-        # the packaged selection; every other field must match in full.
-        saved = {'effort': 'medium', 'enabled': True, **saved}
-        packaged = {'effort': 'medium', 'enabled': True, **defaults[name]}
+        # Compare the implied effort just as the dispatcher will resolve it.
+        reference = defaults[name]
+        implied = default_activity_effort(reference.get('provider'), reference.get('model'))
+        saved = {'effort': implied, 'enabled': True, **saved}
+        packaged = {'effort': implied, 'enabled': True, **reference}
         return saved == packaged
 
     def enabled(profile):
@@ -311,33 +414,71 @@ def migrate_activity_defaults(config, example, target_version, *, claude_host=Fa
             return False
         if name == 'implementation':
             gemini = config['providers']['gemini']
-            return (gemini.get('model') == 'gemini-3.8-flash-medium' and
-                    gemini.get('effort', 'medium') == 'medium')
+            # For an absent activity, infer the chain from the effective legacy
+            # model. An old effort override still protects an existing chain.
+            return (gemini.get('model') == GEMINI_IMPLEMENT_MODEL and
+                    (name not in activities or gemini.get('effort', 'medium') == 'medium'))
         return True
 
-    for name, replacement in replacements.items():
-        if name in activities:
-            current = activities[name]
-            if (target_version < 15 and current == snapshot.get(name) and
-                    eligible(name, current, replacement)):
-                activities[name] = copy.deepcopy(replacement)
+    for name, replacement in example['activities'].items():
+        missing = name not in activities
+        if not missing and (target_version >= 18 or activities[name] != snapshot.get(name)):
+            continue
+        old = snapshot.get(name, replacement)
+        prior_default = v17.get(name, replacement)
+        if target_version == 19:
+            # Rebuild missing activities without reviving a repurposed old name.
+            old = prior_default = [p for p in prior_default if p not in RETIRED_GEMINI_PROFILES]
+        # Check the full historical v18 route for alterations before promoting
+        # older stock chains. The saved v18 chains themselves need only pruning.
+        compared = [*v18.get(name, []), *replacement] if target_version < 19 else replacement
+        if eligible(name, old, compared):
+            candidate = replacement
+        elif eligible(name, old, prior_default):
+            # A saved Helium customization can block v18 while leaving v17 safe.
+            candidate = prior_default
+        elif not missing:
+            continue
         else:
             # Missing activities are optional. Infer only safe prior routes;
             # never activate an unused disabled/custom newly added selection.
-            old = snapshot.get(name, replacement)
-            if eligible(name, old, replacement):
-                candidate = replacement
-            else:
-                added = set(old) - set(previous.get(name, []))
-                candidate = [profile for profile in old
-                             if profile not in added or unchanged(profile)]
-                if name == 'implementation':
-                    # Hydrogen must not bypass a saved Flash/legacy selection.
-                    candidate = [profile for profile in candidate
-                                 if profile != 'gemini-hydrogen']
-            candidate = [profile for profile in candidate if enabled(profile)]
-            if candidate:
-                activities[name] = copy.deepcopy(candidate)
+            added = set(old) - set(previous.get(name, []))
+            candidate = [profile for profile in old
+                         if profile not in added or unchanged(profile)]
+            # A missing activity must not bypass a saved Flash selection
+            # with Hydrogen, or activate a customized/disabled Hydrogen.
+            for hydrogen, flash in (('gemini-hydrogen', 'gemini-flash'),
+                                    ('gemini-hydrogen-high', 'gemini-flash-high')):
+                if name == 'implementation' or not unchanged(flash) or not unchanged(hydrogen):
+                    candidate = [profile for profile in candidate if profile != hydrogen]
+        if missing:
+            candidate = [profile for profile in candidate if enabled(profile) and
+                         not retired_gemini_profile(profiles.get(profile, defaults.get(profile)))]
+        if candidate or not missing:
+            activities[name] = copy.deepcopy(candidate)
+
+
+def retire_gemini_routes(config):
+    profiles, activities = config['profiles'], config['activities']
+    retired = {name: profile for name, profile in profiles.items() if retired_gemini_profile(profile)}
+    # Check retired definitions before discarding them. Disabled entries are
+    # valid definitions and can be removed along with their references.
+    validate_activity_registry({**config, 'profiles': retired, 'activities': {}})
+    removed = retired.keys() | (RETIRED_GEMINI_PROFILES.keys() - profiles.keys())
+    for name, chain in activities.items():
+        # Leave malformed chains intact for the registry validator.
+        if (isinstance(chain, list) and all(isinstance(profile, str) for profile in chain) and
+                len(chain) == len(set(chain)) and removed.intersection(chain)):
+            remaining = [profile for profile in chain if profile not in removed]
+            if not remaining:
+                raise PreflightError(
+                    f'Activity {name} only references retired Gemini profiles. '
+                    f'Choose a supported profile in activities.{name}, or use --refresh-routing '
+                    'to restore the packaged routing.'
+                )
+            activities[name] = remaining
+    for name in retired:
+        del profiles[name]
 
 
 def merge_muse_profiles(entry, source_defaults):
@@ -412,7 +553,7 @@ def resolve_routing(source, root, gemini_override=None, claude_override=None, re
 
     source_defaults = example['providers'] if preserving else {}
 
-    target_version = config.get('version', 1) if preserving else 15
+    target_version = config.get('version', 1) if preserving else ROUTING_VERSION
     if isinstance(target_version, bool) or not isinstance(target_version, int):
         raise PreflightError('Routing configuration version must be an integer.')
 
@@ -428,7 +569,7 @@ def resolve_routing(source, root, gemini_override=None, claude_override=None, re
         if entry is None and preserving:
             default_entry = source_defaults.get(provider, {
                 'executable': command,
-                'model': {'gemini': 'gemini-3.8-flash-medium', 'claude': 'claude-opus-5-5', 'muse': 'muse-wonder-1.0', 'openai': 'gpt-6.1-sol', 'inception': 'mercury-3'}[provider]
+                'model': {'gemini': GEMINI_IMPLEMENT_MODEL, 'claude': 'claude-opus-5-5', 'muse': 'muse-wonder-1.0', 'openai': 'gpt-6.1-sol', 'inception': 'mercury-3'}[provider]
             })
             entry = copy.deepcopy(default_entry)
             config['providers'][provider] = entry
@@ -534,11 +675,7 @@ def resolve_routing(source, root, gemini_override=None, claude_override=None, re
                     raise PreflightError('retired_secret_env_vars must be a list of environment variable names.')
                 if env_name not in names:
                     names.append(env_name)
-            config['version'] = 15
-        else:
-            config['version'] = max(target_version, 15)
-    else:
-        config['version'] = 15
+    config['version'] = max(target_version, ROUTING_VERSION)
     # v12 adds editable activity chains. Retain explicit operator choices and
     # carry forward legacy provider pin customizations into the routine profile.
     default_profiles = example.get('profiles', {})
@@ -549,14 +686,23 @@ def resolve_routing(source, root, gemini_override=None, claude_override=None, re
     activities = config.setdefault('activities', {})
     if not isinstance(profiles, dict) or not isinstance(activities, dict):
         raise PreflightError('Routing profiles and activities must be objects.')
+    # Normalize the legacy pin before using it to infer a missing activity or
+    # carrying an older provider selection forward into the profile registry.
+    if preserving and target_version < 19:
+        gemini = config['providers']['gemini']
+        if retired_antigravity_model(gemini.get('model')):
+            gemini['model'] = GEMINI_IMPLEMENT_MODEL
     if preserving and target_version < 12:
         mappings = {'gemini': 'gemini-flash', 'claude': 'claude-opus', 'muse': 'muse-wonder', 'openai': 'openai-sol'}
         for provider, profile_name in mappings.items():
             entry = config['providers'].get(provider, {})
             if isinstance(entry, dict) and profile_name not in profiles:
-                profile = copy.deepcopy(default_profiles[profile_name])
+                if provider == 'gemini' and entry['model'] == GEMINI_IMPLEMENT_MODEL:
+                    continue
                 source_entry = source_defaults.get(provider, {})
-                if entry.get('model') != source_entry.get('model'):
+                reference = RETIRED_GEMINI_PROFILES['gemini-flash'] if provider == 'gemini' else default_profiles[profile_name]
+                profile = copy.deepcopy(reference)
+                if provider == 'gemini' or entry.get('model') != source_entry.get('model'):
                     profile['model'] = entry['model']
                 if entry.get('effort', 'medium') != source_entry.get('effort', 'medium'):
                     profile['effort'] = entry['effort']
@@ -567,12 +713,22 @@ def resolve_routing(source, root, gemini_override=None, claude_override=None, re
                 profiles[new] = {'provider': 'muse', **copy.deepcopy(muse_profiles[old])}
     if preserving:
         migrate_activity_defaults(config, example, target_version, claude_host=routing_overlay is not None)
+    # At v19 a missing unused default can be a profile we retired on upgrade.
+    # Keep it absent on reinstall, while still filling a referenced stock key.
+    referenced = {profile for chain in activities.values() if isinstance(chain, list)
+                  for profile in chain if isinstance(profile, str)}
     for name, value in default_profiles.items():
-        profiles.setdefault(name, copy.deepcopy(value))
+        if not preserving or target_version != ROUTING_VERSION or name in referenced:
+            profiles.setdefault(name, copy.deepcopy(value))
     if not preserving:
         for name, value in default_activities.items():
             activities.setdefault(name, copy.deepcopy(value))
     try:
+        if preserving:
+            # A saved registry can mask a malformed packaged entry on reinstall.
+            validate_activity_registry({**example, 'profiles': default_profiles, 'activities': default_activities})
+        if preserving and target_version < 19:
+            retire_gemini_routes(config)
         validate_activity_registry(config)
     except ValueError as exc:
         raise PreflightError(str(exc)) from exc

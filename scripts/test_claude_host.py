@@ -28,7 +28,7 @@ from install import (  # noqa: E402
     replace_lines,
 )
 from scripts.provider_runner import activity_routes  # noqa: E402
-from scripts.test_install import copy_source_package  # noqa: E402
+from scripts.test_install import copy_source_package, historical_gemini  # noqa: E402
 
 SCRATCH_BASE = REPO_ROOT / ".llm-output" / "scratch_test_claude_host"
 FRONTMATTER = re.compile(r"\A---\nname: ([a-z-]+)\ndescription: (.+)\ntools: (.+)\nmodel: (haiku|sonnet|opus)\n---\n\n\S")
@@ -103,7 +103,8 @@ class ClaudeHostInstallTests(unittest.TestCase):
         self.assertIn("4. Final answer.", st_role)
         self.assertIn("The earlier sections are committed claims", st_role)
         self.assertEqual(routing["activities"]["structured_thinking"],
-                         ["claude-sonnet", "agy-sonnet", "openai-sol", "gemini-flash", "muse-wonder"])
+                         ["claude-sonnet", "agy-sonnet", "openai-sol", "gemini-neon-high",
+                          "gemini-hydrogen", "muse-wonder"])
         self.assertIn("Structured thinking protocol for qualifying questions", claude_md)
 
     def test_existing_instructions_are_preserved_and_reinstall_is_idempotent(self):
@@ -175,11 +176,11 @@ class ClaudeHostInstallTests(unittest.TestCase):
         self.install()
         path = self.root / "agent-framework/routing.json"
         config = json.loads(path.read_text(encoding="utf-8"))
-        config["activities"]["implementation"] = ["muse-wonder", "gemini-flash"]
+        config["activities"]["implementation"] = ["muse-wonder", "gemini-hydrogen"]
         path.write_text(json.dumps(config), encoding="utf-8")
         self.install()
         self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["activities"]["implementation"],
-                         ["muse-wonder", "gemini-flash"])
+                         ["muse-wonder", "gemini-hydrogen"])
 
     def test_claude_host_upgrade_untouched_chain_promotes_hydrogen(self):
         """Reinstalling Claude host over untouched pre-v14 chain promotes Hydrogen."""
@@ -187,6 +188,7 @@ class ClaudeHostInstallTests(unittest.TestCase):
         path = self.root / "agent-framework/routing.json"
         config = json.loads(path.read_text(encoding="utf-8"))
         config["version"] = 12
+        historical_gemini(config)
         config["activities"]["implementation"] = [
             "gemini-flash", "muse-wonder", "claude-sonnet", "openai-luna"
         ]
@@ -195,9 +197,10 @@ class ClaudeHostInstallTests(unittest.TestCase):
 
         self.install()
         upgraded = json.loads(path.read_text(encoding="utf-8"))
-        self.assertEqual(upgraded.get("version"), 15)
+        self.assertEqual(upgraded.get("version"), 19)
         self.assertEqual(upgraded["activities"]["implementation"], [
-            "gemini-hydrogen", "gemini-flash", "muse-wonder", "claude-sonnet", "openai-luna"
+            "gemini-hydrogen", "muse-wonder", "claude-sonnet", "openai-luna",
+            "gemini-neon-orchestrator", "gemini-neon", "gemini-helium-high"
         ])
 
     def test_config_dir_environment_and_mismatched_home_flags(self):
@@ -275,18 +278,27 @@ class ClaudeRoutingDefaultsTests(unittest.TestCase):
                          "docs_research", "refactor_audit"):
             self.assertEqual(first_provider(activity), "gemini", activity)
 
-    def test_claude_host_implementation_promotes_hydrogen_with_flash_fallback(self):
-        """Claude overlay implementation chain starts with Hydrogen then Flash fallback."""
+    def test_claude_host_implementation_starts_with_hydrogen_and_ends_with_helium(self):
         impl_chain = self.config["activities"]["implementation"]
         self.assertEqual(impl_chain, [
-            "gemini-hydrogen", "gemini-flash", "muse-wonder", "claude-sonnet", "openai-luna"
+            "gemini-hydrogen", "muse-wonder", "claude-sonnet", "openai-luna",
+            "gemini-neon-orchestrator", "gemini-neon", "gemini-helium-high"
         ])
         h_prof = self.config["profiles"][impl_chain[0]]
-        f_prof = self.config["profiles"][impl_chain[1]]
+        orch_prof = self.config["profiles"][impl_chain[-3]]
+        n_prof = self.config["profiles"][impl_chain[-2]]
         self.assertEqual((h_prof["provider"], h_prof["model"], h_prof["effort"]),
                          ("gemini", "gemini-4-hydrogen-medium", "medium"))
-        self.assertEqual((f_prof["provider"], f_prof["model"], f_prof["effort"]),
-                         ("gemini", "gemini-3.8-flash-medium", "medium"))
+        self.assertEqual(self.config["providers"]["gemini"]["model"], "gemini-4-hydrogen-medium")
+        self.assertEqual(orch_prof, {"provider": "gemini", "model": "gemini-pro-orchestrator-neon"})
+        self.assertNotIn("effort", orch_prof)
+        self.assertEqual((n_prof["provider"], n_prof["model"], n_prof["effort"]),
+                         ("gemini", "gemini-4-neon-medium", "medium"))
+        for activity, chain in self.config["activities"].items():
+            if activity in ("implementation", "implementation_complex", "implementation_long_horizon"):
+                self.assertIn("gemini-neon-orchestrator", chain, activity)
+            else:
+                self.assertNotIn("gemini-neon-orchestrator", chain, activity)
 
 
 if __name__ == "__main__":

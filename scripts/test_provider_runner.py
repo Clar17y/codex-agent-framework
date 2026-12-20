@@ -28,7 +28,7 @@ class CoverageContractTests(unittest.TestCase):
         self.task = {"objective": "Coverage contract", "acceptance_criteria": ["Compatible"],
                      "owned_paths": [], "validation": [], "instructions_files": []}
         self.config = {"providers": {
-            "gemini": {"executable": "not-a-real-program", "model": "gemini-3.8-flash-medium"},
+            "gemini": {"executable": "not-a-real-program", "model": "gemini-4-hydrogen-medium"},
             "claude": {"executable": "not-a-real-program", "model": "claude-opus-5-5"}}}
 
     def item(self, **updates):
@@ -180,7 +180,11 @@ class CoverageContractTests(unittest.TestCase):
 
 class AntigravityQuotaTests(unittest.TestCase):
     """Persisted offline evidence, including old caches, drives every decision."""
-    MODELS = {"flash": [f"gemini-3.8-flash-{e}" for e in ("low", "medium", "high")],
+    MODELS = {"flash": ([f"gemini-3.8-flash-{e}" for e in ("low", "medium", "high")]
+                        + [f"gemini-helium-{e}" for e in ("low", "medium", "high", "xhigh")]
+                        + [f"gemini-4-hydrogen-{e}" for e in ("low", "medium", "high", "xhigh")]
+                        + [f"gemini-4-neon-{e}" for e in ("low", "medium", "high", "xhigh")]
+                        + ["gemini-pro-orchestrator-neon"]),
               "claude": [f"claude-{m}-5-5-{e}" for m in ("opus", "sonnet") for e in ("low", "medium", "high")],
               "argon": [f"gemini-4-argon-{e}" for e in ("low", "medium", "high")]}
     ERROR = {"code": "QUOTA_EXHAUSTED", "message": "Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 94h6m29s."}
@@ -188,7 +192,7 @@ class AntigravityQuotaTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(__file__).resolve().parent.parent / ".llm-output" / str(uuid.uuid4())
         self.root.mkdir(parents=True)
-        self.config = {"providers": {"gemini": {"model": self.MODELS["flash"][1]}}}
+        self.config = {"providers": {"gemini": {"model": runner.GEMINI_IMPLEMENT_MODEL}}}
 
     def record(self, model, error=None, logs="offline-terminal"):
         with runner.provider_lock(self.root, 5, "quota.lock"):
@@ -269,6 +273,22 @@ class AntigravityQuotaTests(unittest.TestCase):
                 self.assertEqual(state["quota_scope"], "account")
                 for models in self.MODELS.values():
                     self.assertIsNotNone(runner.quota_state(self.root, "gemini", models[0])[0])
+
+    def test_unlisted_gemini_ids_still_honor_other_family_limits(self):
+        self.record(self.MODELS["argon"][0])
+        for model in ("gemini-4-hydrogen", "gemini-4-hydrogen-max", "gemini-4-hydrogen-high-preview",
+                      "gemini-helium", "gemini-helium-minimal", "gemini-helium-high-preview",
+                      "gemini-4-helium-medium", "gemini-helium-max",
+                      "gemini-4-neon", "gemini-4-neon-max", "gemini-4-neon-high-preview",
+                      "gemini-pro-orchestrator-neon-high", "gemini-pro-orchestrator-neon-preview"):
+            with self.subTest(model=model):
+                self.assertIsNone(runner.individual_quota_family(model, self.ERROR))
+                state, error = runner.quota_state(self.root, "gemini", model)
+                self.assertIsNone(error)
+                self.assertEqual(state["model_family"], "argon")
+                recorded = self.record(model)
+                self.assertEqual(recorded["quota_scope"], "account")
+                runner.quota_path(self.root, "gemini").unlink()
 
     def test_corrupt_or_mismatched_scope_blocks_all_and_is_never_overwritten(self):
         cases = [("gemini-quota.json", '{"retry_at": NaN}'),
@@ -368,7 +388,7 @@ class ProviderTests(unittest.TestCase):
         self.fake.write_text("print('{\"status\":\"SUCCESS\",\"response\":\"Done\"}')", encoding="utf-8")
         self.config = self.root / "config.json"
         self.settings = {"providers": {
-            "gemini": {"executable": [sys.executable, str(self.fake)], "model": "gemini-3.8-flash-medium", "heartbeat_seconds": 0},
+            "gemini": {"executable": [sys.executable, str(self.fake)], "model": "gemini-4-hydrogen-medium", "heartbeat_seconds": 0},
             "claude": {"executable": [sys.executable, str(self.fake)], "model": "claude-opus-5-5"}},
             "timeout_seconds": 5,
             "heartbeat_seconds": 0}
@@ -647,7 +667,7 @@ class ProviderTests(unittest.TestCase):
     def test_gemini_stream_progress_is_compact_and_terminal_result_completes(self):
         events = [
             {"event": "init", "conversation_id": "conversation-1",
-             "init": {"model": "gemini-3.8-flash-medium", "tools": ["view_file"]}},
+             "init": {"model": "gemini-4-hydrogen-medium", "tools": ["view_file"]}},
             {"event": "step_update", "step_update": {"conversation_id": "conversation-1",
              "step_index": 1, "state": "ACTIVE", "step_type": "tool", "tool_name": "view_file",
              "tool_info": {"parameters": {"AbsolutePath": "secret-path"}}}},
@@ -724,7 +744,7 @@ class ProviderTests(unittest.TestCase):
 
     def test_gemini_stream_non_event_json_is_not_terminal(self):
         lines = [
-            {"event": "init", "conversation_id": "conversation-1", "init": {"model": "gemini-3.8-flash-medium"}},
+            {"event": "init", "conversation_id": "conversation-1", "init": {"model": "gemini-4-hydrogen-medium"}},
             {"error": {"code": "TRANSIENT", "message": "not a terminal event"}},
         ]
         self.fake.write_text(
@@ -789,7 +809,7 @@ class ProviderTests(unittest.TestCase):
         self.assertNotIn("secret", json.dumps([unknown_event, unknown_status]))
 
     def test_gemini_stream_init_then_plain_stderr_quota_is_cached(self):
-        init = {"event": "init", "conversation_id": "conversation-1", "init": {"model": "gemini-3.8-flash-medium"}}
+        init = {"event": "init", "conversation_id": "conversation-1", "init": {"model": "gemini-4-hydrogen-medium"}}
         self.fake.write_text(
             "import json, sys\n"
             f"print(json.dumps({init!r}), flush=True)\n"
@@ -801,7 +821,7 @@ class ProviderTests(unittest.TestCase):
         self.assertTrue((self.root / "state" / "gemini-quota.json").exists())
 
     def test_gemini_stream_init_then_json_stderr_failure_is_terminal(self):
-        init = {"event": "init", "conversation_id": "conversation-1", "init": {"model": "gemini-3.8-flash-medium"}}
+        init = {"event": "init", "conversation_id": "conversation-1", "init": {"model": "gemini-4-hydrogen-medium"}}
         failure = {"status": "ERROR", "response": "Invalid model"}
         self.fake.write_text(
             "import json, sys\n"
@@ -1042,7 +1062,7 @@ class ProviderTests(unittest.TestCase):
 
     def test_provider_timing_default_is_gemini_specific(self):
         config = {"providers": {
-            "gemini": {"model": "gemini-3.8-flash-medium"},
+            "gemini": {"model": "gemini-4-hydrogen-medium"},
             "claude": {"model": "claude-opus-5-5"},
             "deepseek": {"model": "deepseek-flash"},
         }}
@@ -1063,7 +1083,7 @@ class ProviderTests(unittest.TestCase):
 
     def test_positive_heartbeat_interval_is_clamped_to_safe_minimum(self):
         config = {"providers": {
-            "gemini": {"model": "gemini-3.8-flash-medium", "heartbeat_seconds": 0.01},
+            "gemini": {"model": "gemini-4-hydrogen-medium", "heartbeat_seconds": 0.01},
         }}
         self.assertEqual(
             runner.provider_timing(config, "gemini")[2],
@@ -2032,26 +2052,36 @@ class ProviderTests(unittest.TestCase):
         self.assertEqual(cmd[cmd.index("--tools") + 1], "Read,Glob,Grep")
 
     def test_legacy_gemini_implement_pin_and_activity_hydrogen_command(self):
-        """Legacy implement role requires gemini-3.8-flash-medium pin while activity accepts hydrogen."""
-        flash_provider = {"executable": "agy", "model": "gemini-3.8-flash-medium"}
         hydrogen_provider = {"executable": "agy", "model": "gemini-4-hydrogen-medium"}
 
-        # Legacy implement role accepts pinned flash model
-        cmd = runner.command_for("implement", flash_provider, "do work", 3600, self.root)
-        self.assertIn("gemini-3.8-flash-medium", cmd)
-        self.assertIn("--mode", cmd)
-        self.assertIn("accept-edits", cmd)
+        for activity in (None, "implementation"):
+            with self.subTest(activity=activity):
+                command = runner.command_for("implement", hydrogen_provider, "do work", 3600, self.root,
+                                             activity=activity)
+                self.assertEqual(command[command.index("--model") + 1], "gemini-4-hydrogen-medium")
+                self.assertEqual(command[command.index("--mode") + 1], "accept-edits")
 
-        # Legacy implement role rejects hydrogen model
-        with self.assertRaisesRegex(ValueError, "implement requires pinned model gemini-3.8-flash-medium"):
-            runner.command_for("implement", hydrogen_provider, "do work", 3600, self.root)
+        for model in ("gemini-4-hydrogen-high", "gemini-helium-medium", "gemini-4-neon-medium",
+                      "gemini-pro-orchestrator-neon"):
+            with self.subTest(model=model):
+                provider = {**hydrogen_provider, "model": model}
+                with self.assertRaisesRegex(ValueError, "implement requires pinned model gemini-4-hydrogen-medium"):
+                    runner.command_for("implement", provider, "do work", 3600, self.root)
+                command = runner.command_for("implement", provider, "do work", 3600, self.root,
+                                             activity="implementation")
+                self.assertEqual(command[command.index("--model") + 1], model)
 
-        # Activity dispatch accepts hydrogen profile model
-        activity_cmd = runner.command_for("implement", hydrogen_provider, "do work", 3600, self.root,
-                                          activity="implementation")
-        self.assertIn("gemini-4-hydrogen-medium", activity_cmd)
-        self.assertIn("--mode", activity_cmd)
-        self.assertIn("accept-edits", activity_cmd)
+    def test_retired_gemini_ids_cannot_construct_commands(self):
+        for family in ("gemini-3.8-flash", "gemini-4-argon"):
+            for suffix in ("", "-low", "-medium", "-high"):
+                model = family + suffix
+                provider = {"executable": "agy", "model": model}
+                for role, activity in (("implement", None), ("implement", "implementation"),
+                                       ("review", "planning")):
+                    with self.subTest(model=model, activity=activity):
+                        with self.assertRaisesRegex(ValueError, f"Retired Gemini model {model}"):
+                            runner.command_for(role, provider, "offline", 3600, self.root,
+                                               provider_name="gemini", activity=activity)
 
     def test_stream_telemetry_production_intervals_are_bounded(self):
         self.assertGreaterEqual(runner.STREAM_POLL_SECONDS, 0.5)
@@ -2545,7 +2575,7 @@ class ProviderTests(unittest.TestCase):
         ]
         # Gemini loaded with markers
         gemini_events = [
-            {"event": "init", "prompt": markers[0], "init": {"model": "gemini-3.8-flash-medium"}},
+            {"event": "init", "prompt": markers[0], "init": {"model": "gemini-4-hydrogen-medium"}},
             {"event": "step_update", "step_update": {
                 "step_index": 1, "state": "ACTIVE", "step_type": "tool", "tool_name": "run_command",
                 "tool_info": {"parameters": {"command": markers[4], "args": [markers[3]]}},
@@ -2632,7 +2662,7 @@ class JevGateTests(unittest.TestCase):
             "providers": {
                 "gemini": {
                     "executable": [sys.executable, str(self.fake)],
-                    "model": "gemini-3.8-flash-medium",
+                    "model": "gemini-4-hydrogen-medium",
                     "heartbeat_seconds": 0
                 },
                 "claude": {
@@ -3179,6 +3209,173 @@ class MuseApiCliTests(unittest.TestCase):
             registry.QueryValueEx.assert_called_once_with(registry.OpenKey.return_value.__enter__.return_value, "META_API_KEY")
             registry.OpenKey.side_effect = PermissionError("User environment unavailable")
             self.assertIsNone(runner.windows_user_secret("META_API_KEY"))
+
+
+class NeonProfileAndCommandTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(__file__).resolve().parent.parent / ".llm-output" / str(uuid.uuid4())
+        self.root.mkdir(parents=True)
+        self.home = self.root / "home"
+        self.reader_file = self.home / ".gemini" / "config" / "agents" / "framework-reader.md"
+        self.reader_file.parent.mkdir(parents=True)
+        self.reader_file.write_text(
+            "---\nname: framework-reader\ndescription: Framework static reader.\n"
+            "tools:\n  - view_file\n  - grep_search\n"
+            "mainAgent: true\nsubagent: false\ncommandExecutionPolicy: off\n"
+            "mcpServers: []\nskills: []\nplugins: []\n---\n",
+            encoding="utf-8",
+        )
+        self.fake = self.root / "fake_agy.py"
+        self.argv_log = self.root / "seen_argv.json"
+        self.fake.write_text(
+            f"import json, pathlib, sys\n"
+            f"pathlib.Path({str(self.argv_log)!r}).write_text(json.dumps(sys.argv[1:]), encoding='utf-8')\n"
+            "print(json.dumps({'status': 'SUCCESS', 'response': 'Done'}))\n",
+            encoding="utf-8",
+        )
+        self.task = self.root / "task.json"
+        runner.write_json(self.task, {
+            "objective": "Test Neon routing",
+            "acceptance_criteria": ["Done"],
+            "owned_paths": ["scripts/provider_runner.py"],
+            "validation": [],
+            "instructions_files": [],
+        })
+        self.config_path = self.root / "routing.json"
+        self.state_dir = self.root / "state"
+        self.config = {
+            "providers": {
+                "gemini": {
+                    "executable": [sys.executable, str(self.fake)],
+                    "model": "gemini-4-hydrogen-medium",
+                    "effort": "medium",
+                    "reader_agent": "framework-reader",
+                    "reader_agent_file": str(self.reader_file),
+                    "heartbeat_seconds": 0,
+                }
+            },
+            "profiles": {
+                "gemini-neon": {"provider": "gemini", "model": "gemini-4-neon-medium", "effort": "medium"},
+                "gemini-neon-high": {"provider": "gemini", "model": "gemini-4-neon-high", "effort": "high"},
+                "gemini-neon-orchestrator": {"provider": "gemini", "model": "gemini-pro-orchestrator-neon"},
+                "custom-orch-alias": {"provider": "gemini", "model": "gemini-pro-orchestrator-neon"},
+            },
+            "activities": {
+                "planning": ["gemini-neon", "gemini-neon-high"],
+                "implementation": ["gemini-neon-orchestrator", "gemini-neon"],
+                "implementation_complex": ["gemini-neon-orchestrator", "gemini-neon-high"],
+                "implementation_long_horizon": ["gemini-neon-orchestrator", "gemini-neon-high"],
+                "orchestration": ["custom-orch-alias"],
+            },
+            "timeout_seconds": 5,
+            "heartbeat_seconds": 0,
+        }
+
+    def _args(self, **kwargs):
+        base = dict(activity=None, profile=None, provider=None, workspace=str(self.root),
+                    task_file=str(self.task), config=str(self.config_path),
+                    state_dir=str(self.state_dir), dry_run=False, review_reason=None,
+                    muse_profile=None, review_effort=None, muse_auth=None)
+        base.update(kwargs)
+        return argparse.Namespace(**base)
+
+    def test_standalone_neon_profiles_pass_model_effort_and_static_reader(self):
+        with mock.patch("pathlib.Path.home", return_value=self.home):
+            for profile_name, expected_model, expected_effort in (
+                ("gemini-neon", "gemini-4-neon-medium", "medium"),
+                ("gemini-neon-high", "gemini-4-neon-high", "high"),
+            ):
+                with self.subTest(profile=profile_name):
+                    _, eff = runner.effective_activity_provider(self.config, profile_name)
+                    plan_cmd = runner.command_for("review", eff, "plan", 30, self.root,
+                                                  eff["effort"], provider_name="gemini", activity="planning")
+                    self.assertEqual(plan_cmd[plan_cmd.index("--model") + 1], expected_model)
+                    self.assertEqual(plan_cmd[plan_cmd.index("--effort") + 1], expected_effort)
+                    self.assertEqual(plan_cmd[plan_cmd.index("--agent") + 1], "framework-reader")
+
+                    write_cmd = runner.command_for("implement", eff, "write", 30, self.root,
+                                                   eff["effort"], provider_name="gemini", activity="implementation")
+                    self.assertEqual(write_cmd[write_cmd.index("--model") + 1], expected_model)
+                    self.assertEqual(write_cmd[write_cmd.index("--effort") + 1], expected_effort)
+                    self.assertIn("--mode", write_cmd)
+                    self.assertIn("accept-edits", write_cmd)
+
+    def test_orchestrator_model_omits_effort_in_status_dry_run_real_run_and_custom_profile(self):
+        runner.write_json(self.config_path, self.config)
+        status, code = runner.activity_status(self._args(activity="implementation"))
+        self.assertEqual(code, 0)
+        orch_entry = status["routes"][0]
+        self.assertEqual(orch_entry["profile"], "gemini-neon-orchestrator")
+        self.assertEqual(orch_entry["model"], "gemini-pro-orchestrator-neon")
+        self.assertIsNone(orch_entry["effort"])
+
+        # Custom profile nickname still keys off exact model ID, not profile name.
+        orch_status, code = runner.activity_status(self._args(activity="orchestration"))
+        self.assertEqual(code, 0)
+        self.assertEqual(orch_status["routes"][0]["profile"], "custom-orch-alias")
+        self.assertIsNone(orch_status["routes"][0]["effort"])
+
+        dry, code = runner.dispatch_activity(self._args(activity="implementation", profile="gemini-neon-orchestrator", dry_run=True))
+        self.assertEqual((dry["status"], code), ("dry_run", 0))
+        self.assertIsNone(dry["result"]["effort"])
+        self.assertNotIn("--effort", dry["result"]["command"])
+        self.assertEqual(dry["result"]["command"][dry["result"]["command"].index("--model") + 1],
+                         "gemini-pro-orchestrator-neon")
+
+        real, code = runner.dispatch_activity(self._args(activity="implementation", profile="gemini-neon-orchestrator", dry_run=False))
+        self.assertEqual((real["status"], code), ("completed", 0))
+        self.assertIsNone(real["result"]["effort"])
+        seen_argv = runner.read_json(self.argv_log)
+        self.assertNotIn("--effort", seen_argv)
+        self.assertEqual(seen_argv[seen_argv.index("--model") + 1], "gemini-pro-orchestrator-neon")
+        prompt = seen_argv[seen_argv.index("--print") + 1]
+        self.assertIn("built-in Neon planner and configured executor within this session", prompt)
+        self.assertNotIn("Hydrogen", prompt)
+        self.assertIn("Do not launch additional agents or providers", prompt)
+
+    def test_orchestrator_rejects_explicit_effort(self):
+        for bad_effort in ("low", "medium", "high", "xhigh", ""):
+            with self.subTest(effort=bad_effort):
+                bad_cfg = runner.copy.deepcopy(self.config)
+                bad_cfg["profiles"]["gemini-neon-orchestrator"]["effort"] = bad_effort
+                with self.assertRaisesRegex(ValueError, "manages effort internally"):
+                    runner.validate_activity_registry(bad_cfg)
+                with self.assertRaisesRegex(ValueError, "manages effort internally"):
+                    runner.effective_activity_provider(bad_cfg, "gemini-neon-orchestrator")
+
+        orch_provider = {"executable": "agy", "model": "gemini-pro-orchestrator-neon"}
+        with self.assertRaisesRegex(ValueError, "manages effort internally"):
+            runner.command_for("implement", orch_provider, "work", 30, self.root,
+                               "medium", provider_name="gemini", activity="implementation")
+        with self.assertRaisesRegex(ValueError, "manages effort internally"):
+            runner.command_for("implement", {**orch_provider, "effort": "medium"}, "work", 30, self.root,
+                               provider_name="gemini", activity="implementation")
+
+    def test_orchestrator_blocked_from_static_read_chains_only(self):
+        for static_activity in ("planning", "exploration", "independent_review", "structured_thinking"):
+            with self.subTest(activity=static_activity):
+                bad_cfg = runner.copy.deepcopy(self.config)
+                bad_cfg["activities"][static_activity] = ["custom-orch-alias"]
+                with self.assertRaisesRegex(ValueError, "not allowed in read-only activity"):
+                    runner.validate_activity_registry(bad_cfg)
+
+        orch_provider = {"executable": "agy", "model": "gemini-pro-orchestrator-neon",
+                         "reader_agent": "framework-reader", "reader_agent_file": str(self.reader_file)}
+        with mock.patch("pathlib.Path.home", return_value=self.home):
+            with self.assertRaisesRegex(ValueError, "not allowed in read-only activity"):
+                runner.command_for("review", orch_provider, "plan", 30, self.root,
+                                   provider_name="gemini", activity="planning")
+
+        # Direct execute guard if registry validation was bypassed.
+        runner.write_json(self.config_path, self.config)
+        with self.assertRaisesRegex(ValueError, "not allowed in read-only activity"):
+            runner.execute(self._args(role="review", activity="planning", profile="custom-orch-alias", provider="gemini"))
+
+        # Orchestration still requires allow_delegation=true and owned_paths.
+        orch_task = self.root / "orch-task.json"
+        runner.write_json(orch_task, {"objective": "Orchestrate", "owned_paths": ["scripts/provider_runner.py"]})
+        with self.assertRaisesRegex(ValueError, "explicitly authorize child dispatch"):
+            runner.dispatch_activity(self._args(activity="orchestration", task_file=str(orch_task), dry_run=True))
 
 
 if __name__ == "__main__":

@@ -45,6 +45,32 @@ ACTIVITY_EFFORTS = {"gemini": frozenset(("low", "medium", "high")),
                     "claude": frozenset(("medium", "high")),
                     "openai": frozenset(MUSE_EFFORTS), "muse": frozenset(MUSE_EFFORTS),
                     "inception": frozenset(("low",))}
+NEON_ORCHESTRATOR_MODEL = "gemini-pro-orchestrator-neon"
+GEMINI_IMPLEMENT_MODEL = "gemini-4-hydrogen-medium"
+
+
+def retired_antigravity_model(model):
+    """Match retired CLI IDs, independently of an operator's chosen profile name."""
+    return isinstance(model, str) and bool(re.fullmatch(
+        r"(?:gemini-3\.8-flash|gemini-4-argon)(?:-(?:low|medium|high))?", model))
+
+
+def default_activity_effort(provider, model):
+    """Antigravity manages the effort for the Neon planner and its configured executor."""
+    return None if provider == "gemini" and model == NEON_ORCHESTRATOR_MODEL else "medium"
+
+
+def activity_profile_effort(name, profile):
+    provider, model = profile["provider"], profile["model"]
+    default = default_activity_effort(provider, model)
+    effort = profile.get("effort", default)
+    if default is None:
+        if effort is not None:
+            raise ValueError(f"Profile {name} with model {model} manages effort internally and must omit effort")
+        return None
+    if not isinstance(effort, str) or effort not in ACTIVITY_EFFORTS[provider]:
+        raise ValueError(f"Invalid effort in profile {name}")
+    return effort
 
 
 def validate_activity_registry(config):
@@ -65,9 +91,7 @@ def validate_activity_registry(config):
             raise ValueError(f"Invalid provider in profile {name}")
         if not isinstance(profile.get("model"), str) or not profile["model"].strip():
             raise ValueError(f"Invalid model in profile {name}")
-        effort = profile.get("effort", "medium")
-        if not isinstance(effort, str) or effort not in ACTIVITY_EFFORTS[provider_name]:
-            raise ValueError(f"Invalid effort in profile {name}")
+        activity_profile_effort(name, profile)
         if not isinstance(profile.get("enabled", True), bool):
             raise ValueError(f"Invalid enabled flag in profile {name}")
         entry = providers[provider_name]
@@ -86,9 +110,13 @@ def validate_activity_registry(config):
             p_entry = profiles.get(profile, {})
             if p_entry.get("provider") == "inception" and name != "exploration":
                 raise ValueError(f"Inception provider only supports exploration activity; found in {name}")
+            if (p_entry.get("provider") == "gemini"
+                    and p_entry.get("model") == NEON_ORCHESTRATOR_MODEL
+                    and name in READ_ACTIVITIES):
+                raise ValueError(f"Gemini model {p_entry.get('model')} is not allowed in read-only activity {name}")
 
 
-def activity_routes(config, activity):
+def activity_routes(config, activity, *, pinned_profile=None):
     """Validate the complete registry before selecting or launching a route."""
     validate_activity_registry(config)
     if not isinstance(activity, str) or activity not in READ_ACTIVITIES | WRITE_ACTIVITIES | {"orchestration"}:
@@ -96,7 +124,19 @@ def activity_routes(config, activity):
     activities = config["activities"]
     if activity not in activities:
         raise ValueError(f"Activity {activity} has no chain")
-    return activities[activity]
+    profiles = config["profiles"]
+    chain = activities[activity]
+    routes = [name for name in chain
+              if profiles[name]["provider"] != "gemini"
+              or not retired_antigravity_model(profiles[name]["model"])]
+    if pinned_profile:
+        if pinned_profile not in chain:
+            raise ValueError("Requested profile is not in the activity chain")
+        if pinned_profile not in routes:
+            raise ValueError(f"Requested profile {pinned_profile} uses retired Gemini model "
+                             f"{profiles[pinned_profile]['model']}")
+        return [pinned_profile]
+    return routes
 
 
 def muse_model_for_auth(model, muse_auth):
@@ -111,7 +151,7 @@ def effective_activity_provider(config, profile_name, muse_auth="stored"):
     provider_name = profile["provider"]
     provider = copy.deepcopy(config["providers"][provider_name])
     provider.pop("profiles", None)
-    provider.update(model=profile["model"], effort=profile.get("effort", "medium"))
+    provider.update(model=profile["model"], effort=activity_profile_effort(profile_name, profile))
     if provider_name == "muse":
         provider["model"] = muse_model_for_auth(provider["model"], muse_auth)
     return provider_name, provider
@@ -969,7 +1009,7 @@ def orchestration_writable_roots(provider, state_dir, workspace):
     return [str(path) for path in roots]
 
 
-def command_for(role, provider, prompt, timeout, workspace, effort="medium", provider_name=None, output_dir=None, activity=None, state_dir=None, helper_env=None):
+def command_for(role, provider, prompt, timeout, workspace, effort=None, provider_name=None, output_dir=None, activity=None, state_dir=None, helper_env=None):
     executable = provider["executable"]
     command = [executable] if isinstance(executable, str) else list(executable)
     if not command or not all(isinstance(arg, str) for arg in command):
@@ -988,6 +1028,10 @@ def command_for(role, provider, prompt, timeout, workspace, effort="medium", pro
         raise ValueError(f"Inception provider does not support legacy role {role}; only exploration activity is accepted")
 
     model = provider["model"]
+    if provider_name == "gemini" and retired_antigravity_model(model):
+        raise ValueError(f"Retired Gemini model {model} cannot be launched")
+    if effort is None:
+        effort = default_activity_effort(provider_name, model)
     if activity:
         reader = activity in READ_ACTIVITIES
         if provider_name == "openai":
@@ -1024,8 +1068,15 @@ def command_for(role, provider, prompt, timeout, workspace, effort="medium", pro
                 base += ["--dangerously-skip-permissions"]
             return command + base
         if provider_name == "gemini":
-            base = ["--print", prompt, "--model", model, "--effort", effort,
-                    "--output-format", "stream-json", "--print-timeout", f"{timeout}s"]
+            orchestrated = model == NEON_ORCHESTRATOR_MODEL
+            if orchestrated and reader:
+                raise ValueError(f"Gemini model {model} is not allowed in read-only activity {activity}")
+            if orchestrated and (effort is not None or provider.get("effort") is not None):
+                raise ValueError(f"Gemini model {model} manages effort internally and does not accept explicit effort")
+            base = ["--print", prompt, "--model", model]
+            if effort is not None:
+                base += ["--effort", effort]
+            base += ["--output-format", "stream-json", "--print-timeout", f"{timeout}s"]
             if reader:
                 validate_gemini_reader(provider, workspace)
                 helper = provider.get("reader_agent")
@@ -1091,7 +1142,7 @@ def command_for(role, provider, prompt, timeout, workspace, effort="medium", pro
 
     if role == "implement":
         if provider_name == "gemini":
-            expected = "gemini-3.8-flash-medium"
+            expected = GEMINI_IMPLEMENT_MODEL
             if model != expected:
                 raise ValueError(f"{role} requires pinned model {expected}; got {model}")
             log_file = output_dir / "provider.log" if output_dir else Path(workspace) / ".llm-output" / "provider.log"
@@ -1573,10 +1624,14 @@ ANTIGRAVITY_FAMILIES = ("flash", "claude", "argon")
 
 
 def antigravity_family(model):
-    """Only installed Antigravity model IDs establish an allowance family."""
+    """Recognize exact CLI IDs, including retired models in persisted evidence."""
     if not isinstance(model, str):
         return None
+    # Helium has no "4-" prefix. All Gemini Models variants share the existing Flash record.
     for pattern, family in ((r"gemini-3\.8-flash-(?:low|medium|high)", "flash"),
+                            (r"gemini-helium-(?:low|medium|high|xhigh)", "flash"),
+                            (r"gemini-4-(?:hydrogen|neon)-(?:low|medium|high|xhigh)", "flash"),
+                            (NEON_ORCHESTRATOR_MODEL, "flash"),
                             (r"claude-(?:opus|sonnet)-5-5-(?:low|medium|high)", "claude"),
                             (r"gemini-4-argon-(?:low|medium|high)", "argon")):
         if re.fullmatch(pattern, model):
@@ -2840,6 +2895,9 @@ def execute(args):
             raise ValueError("Activity role/profile/provider mismatch")
         if provider_name == "inception" and activity != "exploration":
             raise ValueError(f"Inception provider only supports exploration activity; got {activity}")
+        if (activity in READ_ACTIVITIES and provider_name == "gemini"
+                and config["profiles"][args.profile].get("model") == NEON_ORCHESTRATOR_MODEL):
+            raise ValueError(f"Gemini model {config['profiles'][args.profile].get('model')} is not allowed in read-only activity {activity}")
     elif getattr(args, "profile", None):
         raise ValueError("--profile is only valid with dispatch")
     if not activity and args.role == "review" and provider_name != "claude":
@@ -2864,7 +2922,7 @@ def execute(args):
     review_effort_arg = getattr(args, "review_effort", None)
     review_reason_arg = getattr(args, "review_reason", None)
     if activity:
-        review_effort = provider.get("effort", "medium")
+        review_effort = provider["effort"]
         review_reason = getattr(args, "review_reason", None)
     elif args.role == "implement":
         if review_effort_arg is not None or review_reason_arg is not None:
@@ -2919,7 +2977,8 @@ def execute(args):
     if getattr(args, "prior_context", None):
         prompt += "\nPrevious route attempts (preserve partial edits and finish remaining checks):\n" + json.dumps(args.prior_context)
     if args.dry_run:
-        command = command_for(args.role, provider, prompt, timeout, workspace, review_effort or "medium", provider_name=provider_name,
+        command = command_for(args.role, provider, prompt, timeout, workspace,
+                              review_effort, provider_name=provider_name,
                               output_dir=workspace / ".llm-output", activity=activity, state_dir=state_dir,
                               helper_env=safe_helper_env)
         dry_run_meta = {"status": "dry_run", "provider": provider_name, "model": provider["model"],
@@ -2928,6 +2987,8 @@ def execute(args):
                         "soft_timeout_seconds": timeout, "termination_grace_seconds": termination_grace,
                         "outer_timeout_seconds": timeout + termination_grace,
                         "heartbeat_seconds": heartbeat_seconds}
+        if activity:
+            dry_run_meta["effort"] = review_effort
         if args.role == "review":
             dry_run_meta["review_effort"] = review_effort
             dry_run_meta["review_reason"] = review_reason
@@ -2952,17 +3013,25 @@ def execute(args):
     # Avoid Windows' command-line length limit; providers have a Read tool.
     prompt_path = output / "prompt.txt"
     prompt_path.write_text(prompt, encoding="utf-8")
-    run_prompt = (f"Read the complete task contract and instructions in {prompt_path} and follow them. " +
-                  ("Use the shared framework dispatcher for authorized child tasks and wait for their results." if activity == "orchestration" else
-                   "Execute the task yourself; never spawn subagents or use another AI provider."))
+    run_prompt = f"Read the complete task contract and instructions in {prompt_path} and follow them. "
+    if activity == "orchestration":
+        run_prompt += "Use the shared framework dispatcher for authorized child tasks and wait for their results."
+    elif provider_name == "gemini" and provider["model"] == NEON_ORCHESTRATOR_MODEL:
+        run_prompt += ("Use Antigravity's built-in Neon planner and configured executor within this session. "
+                       "Keep both phases within the assigned scope. Do not launch additional agents or providers.")
+    else:
+        run_prompt += "Execute the task yourself; never spawn subagents or use another AI provider."
     command = command_for(args.role, provider, run_prompt,
-                          timeout, workspace, review_effort or "medium", provider_name=provider_name, output_dir=output,
+                          timeout, workspace, review_effort,
+                          provider_name=provider_name, output_dir=output,
                           activity=activity, state_dir=state_dir, helper_env=safe_helper_env)
     result = {"provider": provider_name, "model": provider["model"], **muse_meta, "logs": str(output),
               "soft_timeout_seconds": timeout, "termination_grace_seconds": termination_grace,
               "outer_timeout_seconds": timeout + termination_grace,
               "heartbeat_seconds": heartbeat_seconds,
               "progress_path": str(output / "progress.json")}
+    if activity:
+        result["effort"] = review_effort
     if jev_meta is not None:
         result["jev"] = jev_meta
     if args.role == "review":
@@ -3585,11 +3654,7 @@ def activity_status(args):
         raise ValueError("Choose one of --profile or --provider")
     config = read_json(args.config)
     validate_redaction_secrets(redaction_secrets(config))
-    chain = activity_routes(config, args.activity)
-    if getattr(args, "profile", None):
-        if args.profile not in chain:
-            raise ValueError("Requested profile is not in the activity chain")
-        chain = [args.profile]
+    chain = activity_routes(config, args.activity, pinned_profile=getattr(args, "profile", None))
     if getattr(args, "provider", None):
         chain = [name for name in chain if config["profiles"][name]["provider"] == args.provider]
     if not chain:
@@ -3621,13 +3686,9 @@ def _dispatch_activity_core(args):
         raise ValueError("Legacy --muse-profile/--review-effort cannot be combined with activity dispatch")
     if args.activity not in ("independent_review", "security_review", "deep_review") and args.review_reason:
         raise ValueError("--review-reason is only for review activities")
-    chain = activity_routes(config, args.activity)
     if args.profile and args.provider:
         raise ValueError("Choose one of --profile or --provider")
-    if args.profile:
-        if args.profile not in chain:
-            raise ValueError("Requested profile is not in activity chain")
-        chain = [args.profile]
+    chain = activity_routes(config, args.activity, pinned_profile=args.profile)
     if args.provider:
         chain = [p for p in chain if config["profiles"][p]["provider"] == args.provider]
     if not chain:

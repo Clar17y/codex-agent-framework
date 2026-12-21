@@ -4,13 +4,19 @@ The packaged chains choose standalone Neon High first for delegated planning, se
 
 For exploration, testing, verification and documentation, the default order starts with Helium Medium (`gemini-helium`) followed by Hydrogen Medium. Use `--activity implementation --profile gemini-helium-high` to try Helium High directly. It is the last fallback in that chain. This split reflects [independent results at matching effort](https://artificialanalysis.ai/models/comparisons/gemini-helium-vs-gemini-4-hydrogen). At medium, Helium led Hydrogen on Terminal-Bench 4.1 (39.4% vs 28.3%) but trailed on FrontierCode-AA 2.0 (23.8% vs 31.5%). At high, the FrontierCode scores were close (37.1% vs 36.3%). These are benchmark results. Local task quality and subscription usage still need measurement.
 
-The user subscriptions are Codex Pro, Claude Pro, Google AI Pro and Muse Power. Account allowances and reset behavior differ by provider and can change. API prices cannot be converted to subscription quota. On paid Google AI Pro, Helium, Neon, Hydrogen and Orchestrator (Neon) use the [shared Gemini quota](https://antigravity.google/docs/plans). Antigravity Opus and Sonnet share a separate pool. Direct Claude subscription quota is independent. Exact individual limits on recognized IDs block only their family across efforts. Unknown models, ambiguous limits and manual `quota-set` stay account-wide. A terminal model error can advance after ownership is resolved. Timeouts, cancellation and missing terminal results block fallback.
+The user subscriptions are Codex Pro, Claude Pro and Google AI Pro. Muse runs on Meta Model API credits, not a subscription. Account allowances and reset behavior differ by provider and can change. API prices cannot be converted to subscription quota. On paid Google AI Pro, Helium, Neon, Hydrogen and Orchestrator (Neon) use the [shared Gemini quota](https://antigravity.google/docs/plans). Antigravity Opus and Sonnet share a separate pool. Direct Claude subscription quota is independent. Exact individual limits on recognized IDs block only their family across efforts. Unknown models, ambiguous limits and manual `quota-set` stay account-wide. A terminal model error can advance after ownership is resolved. Timeouts, cancellation and missing terminal results block fallback.
 
 Routing v19 retires Gemini 3.8 Flash and Gemini 4 Argon. The signed-in Antigravity catalog on Google AI Pro omitted both. Check `agy models` and `agy usage --json` for current account availability and quota groups. Upgrades remove retired profiles from saved chains while keeping the relative order of surviving routes. The Gemini Models group keeps its historical `gemini-flash-quota.json` filename. The dispatcher still reads historical Argon records separately so those limits cannot block supported Gemini models.
 
+Routing v20 moves the direct Claude Opus and Sonnet pins from 5.5 to 5.6. These models need [Claude Code v2.1.354 or later](https://code.claude.com/docs/en/model-config); update the CLI before installing. Upgrades change only the packaged 5.5 IDs in the stock direct Claude entries. Aliases such as `opus` and other custom models stay as saved, and an alias resolves to whatever the installed CLI supports. The Antigravity catalog listed only the 5.5 Claude models when v20 was prepared, so the `agy-*` profiles keep those IDs.
+
+v20 also moves the untouched `openai-sol`, `openai-sol-high` and `openai-luna` profiles to `openai-astra-medium`, `openai-astra` and `openai-astra-low`, all on `gpt-6.3-astra`. Customized or disabled profiles and their chain positions stay as saved.
+
+Muse is last in every packaged chain, and `providers.muse.last_resort: true` holds it until every Codex, Claude and Antigravity route in the chain has an active recorded usage limit. Login, model and launch errors do not release it; the held route reports `held_last_resort` with the routes it is `waiting_for`. An explicit `--provider muse` or `--profile muse-*` bypasses the hold. Upgrades never add `last_resort` or `auth_mode` to a saved file.
+
 The installer recognizes historical stock chains by host and version. It preserves unrelated custom profiles, disabled choices, future versions and quota evidence. Mercury exploration remains opt-in and API billing requires explicit authorization. Inception has [announced](https://docs.inceptionlabs.ai/get-started) that its API will shut down after 2026-12-28. The optional pilot has no automatic runtime expiry.
 
-[OpenAI model guidance](https://developers.openai.com/api/docs/models/compare) describes Sol 6.1 as near Astra on complex work at a lower API price and Luna as a focused high-volume model. [Independent Sol comparison](https://artificialanalysis.ai/articles/gpt-6-1-sol-replaces-gpt-6-sol-after-just-7-days-with-near-astra-intelligence) finds Sol max close to Astra on its intelligence and coding indexes; xhigh coding can differ. Those results do not establish medium-effort performance or subscription usage here. Astra remains a current capable model, retained for exceptional depth.
+[OpenAI model guidance](https://developers.openai.com/api/docs/models/compare), as read before GPT-6.3 Astra became the packaged model, describes Sol 6.1 as near Astra on complex work at a lower API price and Luna as a focused high-volume model. [Independent Sol comparison](https://artificialanalysis.ai/articles/gpt-6-1-sol-replaces-gpt-6-sol-after-just-7-days-with-near-astra-intelligence) finds Sol max close to Astra on its intelligence and coding indexes; xhigh coding can differ. Those results do not establish medium-effort performance or subscription usage here. Packaged routes now all use GPT-6.3 Astra by operator preference; the Sol and Luna findings are kept as history and are not evidence about 6.3.
 
 [Artificial Analysis on Muse](https://artificialanalysis.ai/articles/muse-wonder/) reports strong Wonder and Wonder Full coding results in product harnesses, mostly at max effort; Wonder Full's long-horizon advantage remains provisional. [Its Wonder versus Gemini comparison](https://artificialanalysis.ai/models/comparisons/muse-wonder-vs-gemini-3-8-flash) uses Wonder max and Flash high, not medium versus medium. [Google's Flash model card](https://deepmind.google/models/model-cards/gemini-3-8-flash/) and [Anthropic's Sonnet](https://www.anthropic.com/claude-sonnet-5-5), [Opus](https://www.anthropic.com/claude-opus-5-5) and [Haiku](https://www.anthropic.com/claude-haiku-5-5) reports use different harnesses and effort settings; scores should not be treated as a universal ranking. [Independent Haiku versus Luna comparison](https://artificialanalysis.ai/models/comparisons/claude-haiku-5-5-vs-gpt-6-luna) shows meaningful differences on its max-effort tests, so the two small models are not interchangeable.
 
@@ -22,39 +28,37 @@ Edit `routing.json` to choose the priority order. Each profile selects a model a
 
 | Activity | Ordered profiles |
 | --- | --- |
-| orchestration | openai-sol > agy-opus > claude-opus > muse-full > claude-sonnet > gemini-neon-high > gemini-hydrogen > muse-wonder |
-| planning | gemini-neon-high > openai-sol > agy-opus > claude-opus > muse-full > claude-sonnet > gemini-hydrogen-high |
-| exploration | gemini-helium > gemini-hydrogen > openai-luna > agy-sonnet > claude-haiku > muse-wonder > gemini-neon |
-| implementation | gemini-hydrogen > agy-sonnet > muse-wonder > claude-sonnet > openai-sol > gemini-neon-orchestrator > gemini-neon > gemini-helium-high |
-| implementation_complex | openai-sol-high > gemini-neon-high > agy-opus > muse-full > claude-opus > claude-sonnet-high > gemini-hydrogen-high > gemini-neon-orchestrator |
-| implementation_long_horizon | muse-full > agy-opus > gemini-neon-high > claude-opus > openai-sol-high > claude-sonnet-high > gemini-hydrogen-high > gemini-neon-orchestrator |
-| test_design | openai-sol > gemini-neon-high > agy-opus > claude-opus > muse-full > claude-sonnet > gemini-hydrogen |
-| testing | gemini-helium > gemini-hydrogen > openai-sol > agy-sonnet > claude-sonnet > muse-wonder > gemini-neon |
-| verification | gemini-helium > gemini-hydrogen > openai-luna > agy-sonnet > claude-haiku > muse-wonder > gemini-neon |
-| independent_review | agy-opus > claude-opus > openai-sol > muse-full > claude-sonnet > gemini-neon > gemini-hydrogen > muse-wonder |
-| security_review | agy-opus-high > claude-opus-high > openai-sol-high > muse-full-high > claude-sonnet-high > gemini-neon-high > gemini-hydrogen-high |
-| refactor_audit | openai-luna > gemini-neon > agy-sonnet > claude-sonnet > gemini-hydrogen > muse-wonder |
-| documentation | gemini-helium > gemini-hydrogen > agy-sonnet > openai-luna > claude-haiku > muse-wonder > gemini-neon |
-| docs_research | gemini-hydrogen > openai-luna > claude-haiku > muse-wonder > gemini-neon |
-| deep_review | openai-astra > agy-opus-high > claude-opus-high > muse-full-high > openai-sol-high > gemini-neon-high > gemini-hydrogen-high |
-| structured_thinking | claude-sonnet > agy-sonnet > openai-sol > gemini-neon-high > gemini-hydrogen > muse-wonder |
+| orchestration | openai-astra-medium > agy-opus > claude-opus > claude-sonnet > gemini-neon-high > gemini-hydrogen > muse-full > muse-wonder |
+| planning | gemini-neon-high > openai-astra-medium > agy-opus > claude-opus > claude-sonnet > gemini-hydrogen-high > muse-full |
+| exploration | gemini-helium > gemini-hydrogen > openai-astra-low > agy-sonnet > claude-haiku > gemini-neon > muse-wonder |
+| implementation | gemini-hydrogen > agy-sonnet > claude-sonnet > openai-astra-medium > gemini-neon-orchestrator > gemini-neon > gemini-helium-high > muse-wonder |
+| implementation_complex | openai-astra > gemini-neon-high > agy-opus > claude-opus > claude-sonnet-high > gemini-hydrogen-high > gemini-neon-orchestrator > muse-full |
+| implementation_long_horizon | agy-opus > gemini-neon-high > claude-opus > openai-astra > claude-sonnet-high > gemini-hydrogen-high > gemini-neon-orchestrator > muse-full |
+| test_design | openai-astra-medium > gemini-neon-high > agy-opus > claude-opus > claude-sonnet > gemini-hydrogen > muse-full |
+| testing | gemini-helium > gemini-hydrogen > openai-astra-medium > agy-sonnet > claude-sonnet > gemini-neon > muse-wonder |
+| verification | gemini-helium > gemini-hydrogen > openai-astra-low > agy-sonnet > claude-haiku > gemini-neon > muse-wonder |
+| independent_review | agy-opus > claude-opus > openai-astra-medium > claude-sonnet > gemini-neon > gemini-hydrogen > muse-full > muse-wonder |
+| security_review | agy-opus-high > claude-opus-high > openai-astra > claude-sonnet-high > gemini-neon-high > gemini-hydrogen-high > muse-full-high |
+| refactor_audit | openai-astra-low > gemini-neon > agy-sonnet > claude-sonnet > gemini-hydrogen > muse-wonder |
+| documentation | gemini-helium > gemini-hydrogen > agy-sonnet > openai-astra-low > claude-haiku > gemini-neon > muse-wonder |
+| docs_research | gemini-hydrogen > openai-astra-low > claude-haiku > gemini-neon > muse-wonder |
+| deep_review | openai-astra > agy-opus-high > claude-opus-high > gemini-neon-high > gemini-hydrogen-high > muse-full-high |
+| structured_thinking | claude-sonnet > agy-sonnet > openai-astra-medium > gemini-neon-high > gemini-hydrogen > muse-wonder |
 
 ## Model roles and evidence limits
 
 | User model | Default use and evidence limit |
 | --- | --- |
-| GPT-6.1 Sol | General planning, complex implementation and review fallback. Independent [v4.3.2 evaluation](https://artificialanalysis.ai/articles/gpt-6-1-sol-replaces-gpt-6-sol-after-just-7-days-with-near-astra-intelligence) puts **max** one intelligence point and two coding points below Astra; xhigh coding scores one point above Astra. These are not medium-effort measurements. |
-| GPT-6 Astra | Exceptional deep review. [OpenAI guidance](https://developers.openai.com/api/docs/models/compare) still calls it the most capable demanding-work model; it is not deprecated. |
-| GPT-6 Luna | Bounded exploration, verification and audit. Its [FrontierCode 1.1](https://artificialanalysis.ai/articles/frontiercode) max score was 42% on a common harness, with Luna medium also used as qualitative judge; task mix matters. |
-| Claude Opus 5.5 | Independent review and long-horizon alternatives. Its 52% FrontierCode max score led that common-harness set, but coding completion is not a direct review-quality test. |
-| Claude Sonnet 5.5 | Fast scoped implementation and review alternative. [Anthropic's TerminalBench 4](https://www.anthropic.com/claude-sonnet-5-5) 70.6% was a high-effort vendor setup; it does not universally outrank Opus. |
+| GPT-6.3 Astra | Every packaged OpenAI route: low for bounded reads, checks and routine work, medium for planning and review, high for complex implementation, security and deep review. This is the operator's choice; no independent 6.3 benchmark is recorded here. |
+| Claude Opus 5.6 | Independent review and long-horizon alternatives through direct Claude. Antigravity routes still use Opus 5.5. Opus 5.5's 52% FrontierCode max score led that common-harness set, but coding completion is not a direct review-quality test. |
+| Claude Sonnet 5.6 | Fast scoped implementation and review alternative through direct Claude. Antigravity routes still use Sonnet 5.5. Sonnet 5.5's [Anthropic TerminalBench 4](https://www.anthropic.com/claude-sonnet-5-5) 70.6% was a high-effort vendor setup; it does not universally outrank Opus. |
 | Claude Haiku 5.5 | Bounded research and verification. The [independent Haiku/Luna comparison](https://artificialanalysis.ai/models/comparisons/claude-haiku-5-5-vs-gpt-6-luna) shows task-dependent differences rather than interchangeable small models. |
 | Gemini 4 Neon | High leads delegated planning and is an early alternative for complex implementation and test design. Medium is available for routine work and explicit selection. |
 | Orchestrator (Neon) | `gemini-neon-orchestrator` selects Neon for planning and the configured executor (Hydrogen by default, or Helium on supported plans) for implementation in one bounded worker. The CLI manages the effort internally. [Antigravity model guide](https://antigravity.google/docs/models) |
 | Gemini Helium | `gemini-helium-medium` leads four bounded activities. `gemini-helium-high` is available for routine implementation. Both use the existing Gemini Models quota record. [Antigravity launch notes](https://antigravity.google/blog/gemini-helium-in-google-antigravity/) |
 | Gemini 4 Hydrogen | Medium (`gemini-4-hydrogen-medium`) starts routine implementation and follows Helium on bounded tasks. High (`gemini-4-hydrogen-high`) remains available for more demanding work. |
-| Muse Wonder | Routine implementation alternative. [Independent product-harness results](https://artificialanalysis.ai/articles/muse-wonder/) are promising mostly at max effort; medium and Power-account throughput remain unmeasured here. |
-| Muse Wonder Full | Complex/long-horizon alternative. The same independent report shows a stronger product-harness coding index than regular Wonder at max, while [Meta's model card](https://research.meta.ai/static/muse-wonder-model-card) uses xhigh for SWE-Marathon. Long-horizon superiority remains provisional. |
+| Muse Wonder | Last resort on API credits. [Independent product-harness results](https://artificialanalysis.ai/articles/muse-wonder/) are promising mostly at max effort; medium and Power-account throughput remain unmeasured here. |
+| Muse Wonder Full | Subscription-only, so packaged API routes run regular Wonder instead. The same independent report shows a stronger product-harness coding index than regular Wonder at max, while [Meta's model card](https://research.meta.ai/static/muse-wonder-model-card) uses xhigh for SWE-Marathon. Long-horizon superiority remains provisional. |
 
 On one independent [FrontierCode 1.1](https://artificialanalysis.ai/articles/frontiercode) common harness of 100 private maintainer tasks with three attempts each, max scores were Opus 52%, Sol 49%, Astra 47%, and Luna 42%; Muse was not evaluated there. The 58% Opus *pass rate* is a different metric. API cost per task in that setup was Sol $0.81 versus Astra $4.22, not a Codex subscription weight. Early [Techmeme-collected release-day comments](https://www.techmeme.com/?app=1) include praise for Wonder Full on hard tasks and mixed reactions; the original posts were inaccessible during research and do not establish mature consensus or any account's quota.
 

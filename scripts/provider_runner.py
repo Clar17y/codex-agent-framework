@@ -1129,7 +1129,7 @@ def command_for(role, provider, prompt, timeout, workspace, effort=None, provide
     if role == "review":
         if provider_name != "claude":
             raise ValueError(f"Review role is Claude-only; got {provider_name}")
-        expected = "claude-opus-5-5"
+        expected = "claude-opus-5-6"
         if model != expected:
             raise ValueError(f"{role} requires pinned model {expected}; got {model}")
         if effort not in ("medium", "high"):
@@ -1684,14 +1684,14 @@ def quota_path(state_dir, provider, family=None, muse_auth="stored"):
     return state_dir / f"{provider}{suffix}-quota.json"
 
 
-def luna_fallback():
-    return {"model": "gpt-6-luna", "effort": "medium"}
+def native_fallback():
+    return {"model": "gpt-6.3-astra", "effort": "low"}
 
 
 def quota_fallback(provider, config=None):
     if provider in ("gemini", "muse", "inception"):
-        return luna_fallback()
-    return {"model": "gpt-6-astra", "effort": "low"}
+        return native_fallback()
+    return {"model": "gpt-6.3-astra", "effort": "low"}
 
 
 def _sanitize_secret(text, secret):
@@ -1758,7 +1758,8 @@ def windows_user_secret(name):
     return None
 
 
-def muse_auth_mode(args, *, activity_execution=False):
+def muse_auth_mode(args, config, *, activity_execution=False):
+    """Use an explicit selection first, then the operator's providers.muse.auth_mode."""
     selected = getattr(args, "muse_auth", None)
     if selected is not None:
         if selected != "api":
@@ -1767,7 +1768,44 @@ def muse_auth_mode(args, *, activity_execution=False):
             raise ValueError("--muse-auth api requires --provider muse")
         if getattr(args, "profile", None) and not activity_execution:
             raise ValueError("Choose one of --profile or --provider muse with --muse-auth api")
-    return selected or "stored"
+        return selected
+    providers = config.get("providers") if isinstance(config, dict) else None
+    muse = providers.get("muse") if isinstance(providers, dict) else None
+    mode = muse.get("auth_mode", "stored") if isinstance(muse, dict) else "stored"
+    if mode not in ("stored", "api"):
+        raise ValueError("providers.muse.auth_mode must be stored or api")
+    return mode
+
+
+def muse_last_resort(config, *, pinned=False):
+    """Whether unpinned activity routing holds Muse until subscriptions run out."""
+    value = config["providers"].get("muse", {}).get("last_resort", False)
+    if not isinstance(value, bool):
+        raise ValueError("providers.muse.last_resort must be a boolean")
+    return value and not pinned
+
+
+def muse_routes_last(config, chain):
+    """Keep the relative order, with Muse after every other provider."""
+    return sorted(chain, key=lambda name: config["profiles"][name]["provider"] == "muse")
+
+
+def subscription_routes_remaining(config, chain, state_dir):
+    """Return Codex, Claude and Antigravity routes without a confirmed active limit.
+
+    Only recorded quota evidence counts. A login, model or launch failure leaves
+    the route listed, so it cannot release paid Muse API usage.
+    """
+    remaining = []
+    for name in chain:
+        provider, effective = effective_activity_provider(config, name)
+        if (provider not in ("openai", "claude", "gemini") or
+                config["providers"][provider].get("enabled", True) is False):
+            continue
+        state, error = quota_state(state_dir, provider, effective["model"])
+        if error or not state or state.get("retry_at", 0) <= time.time():
+            remaining.append(name)
+    return remaining
 
 
 def get_meta_api_key():
@@ -1847,7 +1885,7 @@ def validate_redaction_secrets(secrets):
     control_labels = (
         "completed", "provider_error", "setup_error", "state_error", "uncertain_exit",
         "fallback_required", "blocked_pending_run", "all_routes_unavailable", "permission_denied",
-        "available_to_try", "skipped_account_block", "skipped_duplicate_route", "review_reason_required",
+        "available_to_try", "skipped_account_block", "skipped_duplicate_route", "held_last_resort", "review_reason_required",
         "operator_resolved_child", "unreadable", "timeout", "cancelled", "running", "resolved",
         "unresolved", "launching", "recorded", "disabled", "failed", "blocked", "dry_run",
         "terminal_established", "fallback_authorized", "fallback_blocked_by_pending", "muse_auth",
@@ -2873,11 +2911,11 @@ def git_evidence(workspace, output, secrets=None):
 
 
 def execute(args):
-    muse_auth = muse_auth_mode(args, activity_execution=bool(getattr(args, "activity", None)))
     workspace = Path(args.workspace).resolve(strict=True)
     if not workspace.is_dir():
         raise ValueError("Workspace must be a directory")
     config = read_json(args.config)
+    muse_auth = muse_auth_mode(args, config, activity_execution=bool(getattr(args, "activity", None)))
     workflow = config.get("workflow", {})
     if not isinstance(workflow, dict):
         raise ValueError("Routing workflow must be an object")
@@ -3055,7 +3093,7 @@ def execute(args):
                 if legacy is not None:
                     result.update(status="blocked_pending_run", pending=legacy,
                                   pending_path=str(state_dir / "gemini-pending.json"),
-                                  fallback=luna_fallback(),
+                                  fallback=native_fallback(),
                                   error="Unresolved legacy run belongs to this workspace or has unknown ownership. Confirm it stopped before resolving its pending record.")
                     release_claim_lock()
                     return finish(result, output, workspace, 1, secrets=secrets)
@@ -3066,7 +3104,7 @@ def execute(args):
                         if pending_workspace is None or claims_overlap(workspace, owned_claims, pending_workspace, pending_owned_paths):
                             result.update(status="blocked_pending_run", pending=pending,
                                           pending_path=str(existing_path),
-                                          fallback=luna_fallback(),
+                                          fallback=native_fallback(),
                                           error="An unresolved provider run owns overlapping paths. Confirm it stopped, then mark its pending record resolved before retrying.")
                             release_claim_lock()
                             return finish(result, output, workspace, 1, secrets=secrets)
@@ -3094,7 +3132,7 @@ def execute(args):
                     return finish(result, output, workspace, 20, secrets=secrets)
                 state, state_error = quota_state(state_dir, provider_name, provider["model"], muse_auth)
                 if state_error:
-                    result.update(status="state_error", fallback=luna_fallback() if provider_name == "gemini" else quota_fallback(provider_name, config),
+                    result.update(status="state_error", fallback=native_fallback() if provider_name == "gemini" else quota_fallback(provider_name, config),
                                   quota_path=str(state_path), error="Malformed or unreadable quota state: " + state_error)
                     release_claim_lock()
                     return finish(result, output, workspace, 1, secrets=secrets)
@@ -3401,8 +3439,8 @@ def execute(args):
             if denied:
                 result.update(status="permission_denied", exit_code=code, denied_actions=denied)
                 if args.role == "implement":
-                    result["fallback"] = luna_fallback()
-                    result["error"] = "Provider denied required tools or file access. Task is incomplete; retry with native Luna fallback."
+                    result["fallback"] = native_fallback()
+                    result["error"] = "Provider denied required tools or file access. Task is incomplete; retry with native Astra fallback."
                 else:
                     result["error"] = "Provider denied required tools or file access. Task is incomplete; no automatic permission bypass."
                 return finish(result, output, workspace, 1, secrets=secrets)
@@ -3430,7 +3468,7 @@ def execute(args):
                 if not terminal_established:
                     result.update(status="uncertain_exit", fallback_authorized=False, fallback_blocked_by_pending=True)
                 else:
-                    result["fallback"] = luna_fallback()
+                    result["fallback"] = native_fallback()
                 if not errors:
                     result["error"] = "No structured terminal result; backend completion uncertain. Pending state blocks new implementation until confirmed stopped."
             elif args.role == "review" and not valid_success:
@@ -3445,23 +3483,23 @@ def execute(args):
         local_stopped = cleanup.get("local_process_stopped") is True
         termination = "Local CLI termination was attempted and observed stopped; provider backend completion remains unverified." if local_stopped else "Local CLI termination was attempted, but local cessation is unconfirmed; provider backend completion remains unverified."
         if args.role == "implement":
-            result.update(status="timeout", fallback=luna_fallback(), fallback_authorized=False, fallback_blocked_by_pending=True,
-                          error=termination + " Confirm provider session stopped before resolving pending state or continuing with Luna fallback.")
+            result.update(status="timeout", fallback=native_fallback(), fallback_authorized=False, fallback_blocked_by_pending=True,
+                          error=termination + " Confirm provider session stopped before resolving pending state or continuing with Astra fallback.")
         else:
             result.update(status="timeout",
                           error=termination + " Confirm provider session stopped.")
     except (OSError, ValueError, TimeoutError) as exc:
         result.update(status="setup_error", error=str(exc))
         if args.role == "implement":
-            result["fallback"] = luna_fallback()
+            result["fallback"] = native_fallback()
     except KeyboardInterrupt:
         result["finished_at"] = dt.datetime.now(UTC).isoformat().replace("+00:00", "Z")
         cleanup = result.get("cleanup", {})
         local_stopped = cleanup.get("local_process_stopped") is True
         termination = "Local CLI termination was attempted and observed stopped; provider backend completion remains unverified." if local_stopped else "Local CLI termination was attempted, but local cessation is unconfirmed; provider backend completion remains unverified."
         if args.role == "implement":
-            result.update(status="cancelled", fallback=luna_fallback(), fallback_authorized=False, fallback_blocked_by_pending=True,
-                          error=termination + " Confirm provider session stopped before resolving pending state or continuing with Luna fallback.")
+            result.update(status="cancelled", fallback=native_fallback(), fallback_authorized=False, fallback_blocked_by_pending=True,
+                          error=termination + " Confirm provider session stopped before resolving pending state or continuing with Astra fallback.")
         else:
             result.update(status="cancelled",
                           error=termination + " Confirm provider session stopped.")
@@ -3543,8 +3581,8 @@ def finish(result, output, workspace, code, secrets=None):
 
 
 def cli_quota_status(args):
-    muse_auth = muse_auth_mode(args)
     config = read_json(args.config)
+    muse_auth = muse_auth_mode(args, config)
     validate_redaction_secrets(redaction_secrets(config))
     if not isinstance(config, dict) or not isinstance(config.get("providers"), dict):
         raise ValueError("Routing configuration must contain a providers object")
@@ -3607,8 +3645,8 @@ def cli_quota_status(args):
 
 
 def cli_quota_set(args):
-    muse_auth = muse_auth_mode(args)
     config = read_json(args.config)
+    muse_auth = muse_auth_mode(args, config)
     validate_redaction_secrets(redaction_secrets(config))
     quota_cooldown(config)
     provider = args.provider
@@ -3647,12 +3685,12 @@ def cli_quota_set(args):
 
 
 def activity_status(args):
-    muse_auth = muse_auth_mode(args)
+    config = read_json(args.config)
+    muse_auth = muse_auth_mode(args, config)
     if getattr(args, "muse_profile", None):
         raise ValueError("Activity status is local only and does not accept --muse-profile")
     if getattr(args, "profile", None) and getattr(args, "provider", None):
         raise ValueError("Choose one of --profile or --provider")
-    config = read_json(args.config)
     validate_redaction_secrets(redaction_secrets(config))
     chain = activity_routes(config, args.activity, pinned_profile=getattr(args, "profile", None))
     if getattr(args, "provider", None):
@@ -3660,13 +3698,17 @@ def activity_status(args):
     if not chain:
         raise ValueError("No profiles match the requested activity/provider")
     state_dir = Path(args.state_dir or (Path(args.config).resolve().parent / "state"))
+    waiting_for = []
+    if muse_last_resort(config, pinned=bool(getattr(args, "profile", None) or getattr(args, "provider", None))):
+        chain = muse_routes_last(config, chain)
+        waiting_for = subscription_routes_remaining(config, chain, state_dir)
     entries = []
     for name in chain:
         provider_name, effective = effective_activity_provider(config, name, muse_auth)
         state, error = quota_state(state_dir, provider_name, effective["model"], muse_auth)
         path = str(quota_path(state_dir, provider_name, muse_auth=muse_auth))
         status = ("state_error" if error else "disabled" if config["providers"][provider_name].get("enabled", True) is False
-                  else "fallback_required" if state and state.get("retry_at", 0) > time.time() else "available_to_try")
+                  else "fallback_required" if state and state.get("retry_at", 0) > time.time() else "held_last_resort" if provider_name == "muse" and waiting_for else "available_to_try")
         entries.append({"profile": name, "provider": provider_name, "model": effective["model"],
                         "effort": effective["effort"], "status": status, "quota_path": path,
                         **({"muse_auth": muse_auth} if provider_name == "muse" else {}),
@@ -3678,8 +3720,8 @@ def activity_status(args):
 
 
 def _dispatch_activity_core(args):
-    muse_auth = muse_auth_mode(args)
     config = read_json(args.config)
+    muse_auth = muse_auth_mode(args, config)
     if not args.activity:
         raise ValueError("dispatch requires --activity")
     if getattr(args, "muse_profile", None) or getattr(args, "review_effort", None):
@@ -3705,6 +3747,10 @@ def _dispatch_activity_core(args):
     if author in PROVIDERS and len({config["profiles"][name]["provider"] for name in chain}) > 1:
         chain = [name for name in chain if config["profiles"][name]["provider"] != author] + [name for name in chain if config["profiles"][name]["provider"] == author]
     state_dir = Path(args.state_dir or (Path(args.config).resolve().parent / "state"))
+    hold_muse = muse_last_resort(config, pinned=bool(args.profile or args.provider))
+    if hold_muse:
+        # Also after author-provider reordering, which can move a subscription last.
+        chain = muse_routes_last(config, chain)
     attempts = []
     blocked = set()
     attempted_api_routes = set()
@@ -3730,6 +3776,12 @@ def _dispatch_activity_core(args):
                              **({"quota": state} if state else {}),
                              **({"error": error} if error else {})})
             continue
+        if provider_name == "muse" and hold_muse:
+            waiting_for = subscription_routes_remaining(config, chain, state_dir)
+            if waiting_for:
+                attempts.append({"profile": name, "provider": provider_name, **muse_meta,
+                                 "status": "held_last_resort", "waiting_for": waiting_for})
+                continue
         if provider_name == "muse" and muse_auth == "api":
             route_key = (effective["model"], effective["effort"])
             if route_key in attempted_api_routes:
@@ -3780,8 +3832,9 @@ def _dispatch_activity_core(args):
 
 
 def dispatch_activity(args):
-    muse_auth_mode(args)
-    validate_redaction_secrets(redaction_secrets(read_json(args.config)))
+    config = read_json(args.config)
+    muse_auth_mode(args, config)
+    validate_redaction_secrets(redaction_secrets(config))
     run_id = getattr(args, "parent_run_id", None) or os.environ.get("FRAMEWORK_PARENT_RUN_ID")
     if not run_id or args.dry_run:
         result, code = _dispatch_activity_core(args)
@@ -3856,7 +3909,7 @@ def main():
         except (OSError, ValueError, KeyError, TypeError) as exc:
             result = {"status": "state_error", "available_to_try": 0, "error": str(exc)}
             if getattr(args, "provider", None):
-                result["fallback"] = luna_fallback() if args.provider in ("gemini", "muse", "inception") else {"model": "gpt-6-astra", "effort": "low"}
+                result["fallback"] = native_fallback() if args.provider in ("gemini", "muse", "inception") else {"model": "gpt-6.3-astra", "effort": "low"}
             code = 1
         print_result(result, args.config)
         return code

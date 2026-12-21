@@ -252,6 +252,48 @@ class MuseProviderTests(unittest.TestCase):
         status, _ = runner.cli_quota_status(self.args)
         self.assertEqual(status["model"], "muse-wonder-full-1.0")
 
+    def test_configured_api_mode_is_the_default_for_every_entry_point(self):
+        self.settings["providers"]["muse"]["auth_mode"] = "api"
+        self.settings["providers"]["openai"] = {"executable": "not-a-real-program", "model": "gpt"}
+        self.settings["profiles"] = {
+            "gpt": {"provider": "openai", "model": "gpt", "effort": "medium"},
+            "full": {"provider": "muse", "model": "muse-wonder-full-1.0", "effort": "medium"}}
+        self.settings["activities"] = {"implementation": ["full", "gpt"]}
+        self.args.dry_run = True
+        result, code = self.run_muse()
+        self.assertEqual((code, result["muse_auth"], result["model"]), (0, "api", "muse-wonder-1.0"))
+        status, _ = runner.cli_quota_status(self.args)
+        self.assertEqual(status["muse_auth"], "api")
+        recorded, _ = runner.cli_quota_set(argparse.Namespace(
+            **{**vars(self.args), "reason": "API limit", "reset_at": None}))
+        self.assertIn("muse-api-quota.json", recorded["quota_path"])
+        self.assertFalse((self.state / "muse-quota.json").exists())
+        (self.state / "muse-api-quota.json").unlink()
+        # Neither the provider nor the auth flag is needed for a normal chain or pinned profile.
+        for profile in (None, "full"):
+            with self.subTest(profile=profile):
+                args = argparse.Namespace(**{**vars(self.args), "provider": None, "profile": profile,
+                                             "activity": "implementation", "review_reason": None})
+                routes = runner.activity_status(args)[0]["routes"]
+                self.assertEqual((routes[0]["muse_auth"], routes[0]["model"]), ("api", "muse-wonder-1.0"))
+                self.assertTrue(all("muse_auth" not in route for route in routes[1:]))
+                dispatched, code = runner.dispatch_activity(args)
+                self.assertEqual((code, dispatched["selected"], dispatched["result"]["muse_auth"]), (0, "full", "api"))
+
+    def test_configured_api_mode_never_falls_back_to_stored_login(self):
+        self.settings["providers"]["muse"]["auth_mode"] = "api"
+        with mock.patch.object(runner, "get_meta_api_key", return_value=None), \
+                mock.patch.object(runner.subprocess, "Popen", side_effect=AssertionError("no launch")):
+            with self.assertRaisesRegex(ValueError, "nonempty META_API_KEY"):
+                self.run_muse()
+
+    def test_invalid_configured_auth_mode_is_rejected(self):
+        for value in ("subscription", None, True):
+            with self.subTest(value=value):
+                self.settings["providers"]["muse"]["auth_mode"] = value
+                with self.assertRaisesRegex(ValueError, "auth_mode must be stored or api"):
+                    self.run_muse()
+
     def test_api_cli_default_is_pinned_to_an_api_model(self):
         self.settings["providers"]["muse"]["model"] = "cli-default"
         self.args.muse_auth = "api"
@@ -530,7 +572,7 @@ class MuseProviderTests(unittest.TestCase):
         self.emit([linked(), terminal("failed", "", "API error 403: Weekly usage limit reached. Resets in 1h. (quota_exhausted)")], 1)
         result, code = self.run_muse()
         self.assertEqual((result["status"], code), ("fallback_required", 20))
-        self.assertEqual(result["fallback"], runner.luna_fallback())
+        self.assertEqual(result["fallback"], runner.native_fallback())
         state = runner.read_json(self.state / "muse-quota.json")
         self.assertEqual((state["reason"], state["provenance"]), ("provider_reset", "provider_reset"))
         self.assertEqual(self.pending()[0]["status"], "resolved")
@@ -569,7 +611,7 @@ class MuseProviderTests(unittest.TestCase):
         with mock.patch.object(runner.subprocess, "Popen", side_effect=AssertionError("no CLI call")):
             result, code = self.run_muse()
         self.assertEqual((result["status"], code), ("state_error", 1))
-        self.assertEqual(result["fallback"], runner.luna_fallback())
+        self.assertEqual(result["fallback"], runner.native_fallback())
 
     def test_manual_quota_set_preserves_longer_existing_block(self):
         self.settings["providers"]["muse"]["model"] = "cli-default"
@@ -736,7 +778,7 @@ class MuseProviderTests(unittest.TestCase):
 
     def test_profile_rejected_for_non_muse_and_review(self):
         self.settings["providers"]["gemini"] = {"executable": "agy", "model": "gemini-4-hydrogen-medium"}
-        self.settings["providers"]["claude"] = {"executable": "claude", "model": "claude-opus-5-5", "effort": "medium"}
+        self.settings["providers"]["claude"] = {"executable": "claude", "model": "claude-opus-5-6", "effort": "medium"}
         runner.write_json(self.config, self.settings)
         for role, provider in (("implement", "gemini"), ("review", "claude")):
             with self.subTest(role=role):

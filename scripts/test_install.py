@@ -35,6 +35,8 @@ from install import (
     CLAUDE_V17_ACTIVITY_DEFAULTS,
     CLAUDE_V18_ACTIVITY_DEFAULTS,
     CLAUDE_PRE_HYDROGEN_DEFAULTS,
+    OPENAI_V20_RENAMES,
+    RETIRED_OPENAI_PROFILES,
 )
 
 SCRATCH_BASE = REPO_ROOT / ".llm-output" / "scratch_test_install"
@@ -55,11 +57,34 @@ def historical_gemini(config):
         name: {'provider': 'gemini', 'model': model, 'effort': effort}
         for name, (model, effort) in V18_GEMINI_MODELS.items()
     })
+    if config.get('version', 0) < 20 or config.get('version') == 99:
+        historical_openai(config)
+
+
+def historical_openai(config):
+    """Restore the OpenAI pins and profile names shipped through v19."""
+    config['providers']['openai']['model'] = 'gpt-6.1-sol'
+    for name in ('openai-astra-medium', 'openai-astra-low'):
+        config['profiles'].pop(name, None)
+    config['profiles']['openai-astra'] = {'provider': 'openai', 'model': 'gpt-6-astra', 'effort': 'high'}
+    config['profiles'].update(json.loads(json.dumps(RETIRED_OPENAI_PROFILES)))
+
+
+def renamed(chain):
+    """Expected v20 names for untouched OpenAI routes."""
+    return list(dict.fromkeys(OPENAI_V20_RENAMES.get(name, name) for name in chain))
+
+
+def upgraded_profiles(profiles):
+    """Expected profile registry after untouched OpenAI routes move to v20."""
+    current = json.loads((REPO_ROOT / 'routing.example.json').read_text(encoding='utf-8'))['profiles']
+    kept = {name: profile for name, profile in profiles.items() if name not in OPENAI_V20_RENAMES}
+    return {**kept, **{name: current[name] for name in OPENAI_V20_RENAMES.values()}}
 
 
 def without_retired(chain):
     """Expected surviving order for a historical stock chain."""
-    return [name for name in chain if name not in V18_GEMINI_MODELS]
+    return renamed([name for name in chain if name not in V18_GEMINI_MODELS])
 
 
 def copy_source_package(dest, extra_dirs=()):
@@ -92,13 +117,13 @@ class TestInstallFramework(unittest.TestCase):
         install_framework(str(self.dest_root), source=str(self.source_root))
         path = self.dest_root / 'agent-framework/routing.json'
         config = json.loads(path.read_text())
-        config['profiles']['openai-sol']['model'] = 'operator-sol'
-        config['activities']['planning'] = ['openai-sol', 'gemini-hydrogen']
+        config['profiles']['openai-astra-medium']['model'] = 'operator-sol'
+        config['activities']['planning'] = ['openai-astra-medium', 'gemini-hydrogen']
         path.write_text(json.dumps(config))
         install_framework(str(self.dest_root), source=str(self.source_root))
         persisted = json.loads(path.read_text())
-        self.assertEqual(persisted['profiles']['openai-sol']['model'], 'operator-sol')
-        self.assertEqual(persisted['activities']['planning'], ['openai-sol', 'gemini-hydrogen'])
+        self.assertEqual(persisted['profiles']['openai-astra-medium']['model'], 'operator-sol')
+        self.assertEqual(persisted['activities']['planning'], ['openai-astra-medium', 'gemini-hydrogen'])
         persisted['activities']['planning'] = ['absent-profile']
         path.write_text(json.dumps(persisted))
         before_bad = path.read_bytes()
@@ -129,7 +154,7 @@ class TestInstallFramework(unittest.TestCase):
             (state_dir / name).write_bytes(content)
         install_framework(str(self.dest_root), source=str(self.source_root))
         upgraded = json.loads(path.read_text())
-        self.assertEqual(upgraded['version'], 19)
+        self.assertEqual(upgraded['version'], 20)
         self.assertEqual(upgraded['activities'], current['activities'])
         self.assertEqual(upgraded['profiles'], current['profiles'])
         self.assertEqual(upgraded['providers']['muse']['timeout_seconds'], 1234)
@@ -167,7 +192,7 @@ class TestInstallFramework(unittest.TestCase):
     def test_unknown_activity_keys_fail_preflight_before_mutation(self):
         source_path = self.source_root / 'routing.example.json'
         source_config = json.loads(source_path.read_text())
-        source_config['activities']['unsupported'] = ['openai-sol']
+        source_config['activities']['unsupported'] = ['openai-astra-medium']
         source_path.write_text(json.dumps(source_config))
         with self.assertRaisesRegex(PreflightError, 'Unknown activity chain: unsupported'):
             install_framework(str(self.dest_root), source=str(self.source_root))
@@ -181,7 +206,7 @@ class TestInstallFramework(unittest.TestCase):
         manifest_path = framework / 'install-manifest.json'
         sentinel = framework / 'README.md'
         saved = json.loads(routing_path.read_text())
-        saved['activities']['unsupported'] = ['openai-sol']
+        saved['activities']['unsupported'] = ['openai-astra-medium']
         routing_path.write_text(json.dumps(saved))
         before = (routing_path.read_bytes(), manifest_path.read_bytes(), sentinel.read_bytes())
         with self.assertRaisesRegex(PreflightError, 'Unknown activity chain: unsupported'):
@@ -189,20 +214,20 @@ class TestInstallFramework(unittest.TestCase):
         self.assertEqual((routing_path.read_bytes(), manifest_path.read_bytes(), sentinel.read_bytes()), before)
 
         saved['activities'].pop('unsupported')
-        saved['activities']['planning'] = ['gemini-hydrogen', 'openai-sol']
+        saved['activities']['planning'] = ['gemini-hydrogen', 'openai-astra-medium']
         routing_path.write_text(json.dumps(saved))
         install_framework(str(self.dest_root), source=str(self.source_root))
         self.assertEqual(json.loads(routing_path.read_text())['activities']['planning'],
-                         ['gemini-hydrogen', 'openai-sol'])
+                         ['gemini-hydrogen', 'openai-astra-medium'])
         stable = routing_path.read_bytes()
-        source_config['activities']['unsupported'] = ['openai-sol']
+        source_config['activities']['unsupported'] = ['openai-astra-medium']
         source_path.write_text(json.dumps(source_config))
         with self.assertRaisesRegex(PreflightError, 'Unknown activity chain: unsupported'):
             install_framework(str(self.dest_root), source=str(self.source_root))
         self.assertEqual(routing_path.read_bytes(), stable)
         source_config['activities'].pop('unsupported')
         source_path.write_text(json.dumps(source_config))
-        for bad_chain in ([], ['openai-sol', 'openai-sol'], ['absent-profile']):
+        for bad_chain in ([], ['openai-astra-medium', 'openai-astra-medium'], ['absent-profile']):
             with self.subTest(chain=bad_chain):
                 saved['activities']['planning'] = bad_chain
                 routing_path.write_text(json.dumps(saved))
@@ -221,26 +246,26 @@ class TestInstallFramework(unittest.TestCase):
 
         def malformed(config, case):
             if case == 'empty_profile_name':
-                config['profiles'][''] = dict(config['profiles']['openai-sol'])
+                config['profiles'][''] = dict(config['profiles']['openai-astra-medium'])
             elif case == 'blank_profile_name':
-                config['profiles'][' '] = dict(config['profiles']['openai-sol'])
+                config['profiles'][' '] = dict(config['profiles']['openai-astra-medium'])
             elif case == 'unknown_activity':
-                config['activities']['unsupported'] = ['openai-sol']
+                config['activities']['unsupported'] = ['openai-astra-medium']
             elif case == 'empty_chain':
                 config['activities']['planning'] = []
             elif case == 'duplicate_chain':
-                config['activities']['planning'] = ['openai-sol', 'openai-sol']
+                config['activities']['planning'] = ['openai-astra-medium', 'openai-astra-medium']
             elif case == 'unknown_reference':
                 config['activities']['planning'] = ['absent-profile']
             elif case == 'disabled_reference':
-                config['profiles']['openai-sol']['enabled'] = False
-                config['activities']['planning'] = ['openai-sol']
+                config['profiles']['openai-astra-medium']['enabled'] = False
+                config['activities']['planning'] = ['openai-astra-medium']
             elif case == 'unhashable_chain_item':
-                config['activities']['planning'] = [['openai-sol']]
+                config['activities']['planning'] = [['openai-astra-medium']]
             elif case == 'invalid_profile_field':
-                config['profiles']['openai-sol']['unexpected'] = True
+                config['profiles']['openai-astra-medium']['unexpected'] = True
             elif case == 'unhashable_effort':
-                config['profiles']['openai-sol']['effort'] = ['medium']
+                config['profiles']['openai-astra-medium']['effort'] = ['medium']
 
         cases = ('empty_profile_name', 'blank_profile_name', 'unknown_activity', 'empty_chain', 'duplicate_chain',
                  'unknown_reference', 'disabled_reference', 'unhashable_chain_item',
@@ -269,16 +294,16 @@ class TestInstallFramework(unittest.TestCase):
 
         source_base['profiles']['operator-extra'] = {'provider': 'openai', 'model': 'operator-model',
                                                       'effort': 'medium'}
-        source_base['activities']['planning'] = ['operator-extra', 'gemini-hydrogen', 'openai-sol']
+        source_base['activities']['planning'] = ['operator-extra', 'gemini-hydrogen', 'openai-astra-medium']
         self.assertEqual(runner.activity_routes(source_base, 'planning'),
-                         ['operator-extra', 'gemini-hydrogen', 'openai-sol'])
+                         ['operator-extra', 'gemini-hydrogen', 'openai-astra-medium'])
         source_path.write_text(json.dumps(source_base))
         install_framework(str(self.dest_root), source=str(self.source_root))
         framework = self.dest_root / 'agent-framework'
         routing_path = framework / 'routing.json'
         saved_base = json.loads(routing_path.read_text())
         self.assertEqual(runner.activity_routes(saved_base, 'planning'),
-                         ['operator-extra', 'gemini-hydrogen', 'openai-sol'])
+                         ['operator-extra', 'gemini-hydrogen', 'openai-astra-medium'])
         manifest = (framework / 'install-manifest.json').read_bytes()
         readme = (framework / 'README.md').read_bytes()
         for case in cases:
@@ -408,19 +433,19 @@ class TestInstallFramework(unittest.TestCase):
         self.assertTrue((agents_dir / "reviewer.toml").exists())
         self.assertTrue((agents_dir / "structured-thinker.toml").exists())
         expected_roles = {
-            "implementer": ("gpt-6-luna", "medium"),
-            "explorer": ("gpt-6-luna", "medium"),
-            "docs-researcher": ("gpt-6-luna", "medium"),
-            "refactor-auditor": ("gpt-6-luna", "medium"),
-            "verifier": ("gpt-6-luna", "medium"),
-            "complex-implementer": ("gpt-6.1-sol", "medium"),
-            "planner": ("gpt-6.1-sol", "medium"),
-            "test-engineer": ("gpt-6.1-sol", "medium"),
-            "correctness-gate": ("gpt-6.1-sol", "high"),
-            "security-reviewer": ("gpt-6.1-sol", "high"),
-            "quality-gate-max": ("gpt-6.1-sol", "max"),
-            "reviewer": ("gpt-6.1-sol", "medium"),
-            "structured-thinker": ("gpt-6.1-sol", "medium"),
+            "implementer": ("gpt-6.3-astra", "low"),
+            "explorer": ("gpt-6.3-astra", "low"),
+            "docs-researcher": ("gpt-6.3-astra", "low"),
+            "refactor-auditor": ("gpt-6.3-astra", "low"),
+            "verifier": ("gpt-6.3-astra", "low"),
+            "complex-implementer": ("gpt-6.3-astra", "medium"),
+            "planner": ("gpt-6.3-astra", "medium"),
+            "test-engineer": ("gpt-6.3-astra", "medium"),
+            "correctness-gate": ("gpt-6.3-astra", "high"),
+            "security-reviewer": ("gpt-6.3-astra", "high"),
+            "quality-gate-max": ("gpt-6.3-astra", "max"),
+            "reviewer": ("gpt-6.3-astra", "medium"),
+            "structured-thinker": ("gpt-6.3-astra", "medium"),
         }
         for role, expected in expected_roles.items():
             with self.subTest(role=role):
@@ -460,8 +485,8 @@ class TestInstallFramework(unittest.TestCase):
         policy_content = (af_dir / "GLOBAL_POLICY.md").read_text(encoding="utf-8")
         self.assertIn(dest_posix, policy_content)
         self.assertNotIn("{{CODEX_ROOT}}", policy_content)
-        self.assertIn("gpt-6-luna", policy_content)
-        self.assertIn("claude-opus-5-5", policy_content)
+        self.assertIn("gpt-6.3-astra", policy_content)
+        self.assertIn("claude-opus-5-6", policy_content)
         self.assertNotIn("gpt-5.6-", policy_content)
 
         gemini_content = gemini_skill.read_text(encoding="utf-8")
@@ -505,14 +530,14 @@ class TestInstallFramework(unittest.TestCase):
 
         # Check routing.json
         routing = json.loads((af_dir / "routing.json").read_text(encoding="utf-8"))
-        self.assertEqual(routing.get("version"), 19)
+        self.assertEqual(routing.get("version"), 20)
         self.assertIn("providers", routing)
         self.assertIn("gemini", routing["providers"])
         self.assertNotIn("deepseek", routing["providers"])
         self.assertIn("claude", routing["providers"])
         self.assertEqual(routing["providers"]["muse"]["model"], "muse-wonder-1.0")
         self.assertEqual(routing["providers"]["gemini"]["timeout_seconds"], 3600)
-        self.assertEqual(routing["providers"]["claude"]["model"], "claude-opus-5-5")
+        self.assertEqual(routing["providers"]["claude"]["model"], "claude-opus-5-6")
         self.assertEqual(routing["providers"]["claude"]["effort"], "medium")
 
         # Check lock released
@@ -648,7 +673,7 @@ class TestInstallFramework(unittest.TestCase):
         expected_quota = quota.read_bytes()
         install_framework(codex_home=str(self.dest_root), source=str(self.source_root))
         resolved = json.loads(routing_path.read_text(encoding="utf-8"))
-        self.assertEqual(resolved["version"], 19)
+        self.assertEqual(resolved["version"], 20)
         self.assertEqual(resolved["providers"]["muse"]["executable"], "custom-muse")
         self.assertEqual(resolved["providers"]["muse"]["model"], "cli-default")
         self.assertEqual(resolved["providers"]["muse"]["effort"], "high")
@@ -674,7 +699,7 @@ class TestInstallFramework(unittest.TestCase):
         with mock.patch("install.shutil.which", return_value=None):
             install_framework(codex_home=str(self.dest_root), source=str(self.source_root))
         resolved = json.loads(routing_path.read_text(encoding="utf-8"))
-        self.assertEqual(resolved["version"], 19)
+        self.assertEqual(resolved["version"], 20)
         self.assertEqual(resolved["providers"]["muse"]["executable"], "muse")
         self.assertEqual(resolved["providers"]["muse"]["model"], "muse-wonder-1.0")
         self.assertEqual(resolved["providers"]["gemini"]["heartbeat_seconds"], 0)
@@ -684,7 +709,7 @@ class TestInstallFramework(unittest.TestCase):
         install_framework(codex_home=str(self.dest_root), source=str(self.source_root))
         routing_path = self.dest_root / "agent-framework/routing.json"
         fresh = json.loads(routing_path.read_text(encoding="utf-8"))
-        self.assertEqual(fresh["version"], 19)
+        self.assertEqual(fresh["version"], 20)
         self.assertEqual(fresh["providers"]["muse"]["profiles"], {
             "complex": {"model": "muse-wonder-full-1.0", "effort": "medium"},
             "escalation": {"model": "muse-wonder-full-1.0", "effort": "high"}})
@@ -700,14 +725,14 @@ class TestInstallFramework(unittest.TestCase):
         quota.parent.mkdir(parents=True, exist_ok=True)
         quota.write_bytes(b'{"retry_at":4070908800}')
         resolved = resolve_routing(self.source_root, self.dest_root)
-        self.assertEqual(resolved["version"], 19)
+        self.assertEqual(resolved["version"], 20)
         muse = resolved["providers"]["muse"]
         self.assertEqual((muse["executable"], muse["model"], muse["effort"], muse["timeout_seconds"], muse["custom"]),
                          ("custom-muse", "cli-default", "low", 123, "keep"))
         self.assertEqual(muse["profiles"]["complex"], {"model": "muse-wonder-full-1.0", "effort": "medium"})
         self.assertEqual(quota.read_bytes(), b'{"retry_at":4070908800}')
         # Positional calling convention still works.
-        self.assertEqual(resolve_routing(self.source_root, self.dest_root, None, None, False)["version"], 19)
+        self.assertEqual(resolve_routing(self.source_root, self.dest_root, None, None, False)["version"], 20)
 
     def test_muse_profiles_partial_custom_and_repeat(self):
         install_framework(codex_home=str(self.dest_root), source=str(self.source_root))
@@ -843,16 +868,18 @@ class TestInstallFramework(unittest.TestCase):
         role.write_text('model = "gpt-5.6-luna"\n', encoding="utf-8")
 
         install_framework(str(self.dest_root), source=str(self.source_root))
-        data["version"] = 19
-        data["providers"]["claude"]["model"] = "claude-opus-5-5"
+        data["version"] = 20
+        data["providers"]["claude"]["model"] = "claude-opus-5-6"
         data["providers"].pop("deepseek", None)
         for name in V18_GEMINI_MODELS:
             data["profiles"].pop(name)
+        data["providers"]["openai"]["model"] = "gpt-6.3-astra"
+        data["profiles"] = upgraded_profiles(data["profiles"])
         self.assertEqual(json.loads(routing_path.read_text(encoding="utf-8")), data)
         self.assertEqual(quota.read_bytes(), original_quota)
         self.assertEqual(config.read_bytes(), b'model = "gpt-6-astra"\r\n')
-        self.assertEqual(tomllib.loads(role.read_text(encoding="utf-8"))["model"], "gpt-6-luna")
-        self.assertIn("claude-opus-5-5", (self.dest_root / "AGENTS.md").read_text(encoding="utf-8"))
+        self.assertEqual(tomllib.loads(role.read_text(encoding="utf-8"))["model"], "gpt-6.3-astra")
+        self.assertIn("claude-opus-5-6", (self.dest_root / "AGENTS.md").read_text(encoding="utf-8"))
 
         installed = routing_path.read_bytes()
         install_framework(str(self.dest_root), source=str(self.source_root))
@@ -863,7 +890,7 @@ class TestInstallFramework(unittest.TestCase):
         install_framework(str(self.dest_root), source=str(self.source_root))
         routing_path = self.dest_root / "agent-framework/routing.json"
         baseline = routing_path.read_text(encoding="utf-8")
-        cases = [(version, "claude-opus-5", "claude-opus-5-5") for version in (4, 5, 6, 7)]
+        cases = [(version, "claude-opus-5", "claude-opus-5-6") for version in (4, 5, 6, 7)]
         cases += [(7, "custom-opus", "custom-opus"), (8, "claude-opus-5", "claude-opus-5"),
                   (10, "custom-future", "custom-future")]
         for version, before, after in cases:
@@ -874,10 +901,51 @@ class TestInstallFramework(unittest.TestCase):
                 data["providers"]["gemini"]["model"] = "gemini-3.8-flash-medium"
                 routing_path.write_text(json.dumps(data), encoding="utf-8")
                 resolved = resolve_routing(self.source_root, self.dest_root)
-                data["version"] = max(version, 19)
+                data["version"] = max(version, 20)
                 data["providers"]["claude"]["model"] = after
                 data["providers"]["gemini"]["model"] = "gemini-4-hydrogen-medium"
                 self.assertEqual(resolved, data)
+
+    def test_v20_moves_only_packaged_direct_claude_pins(self):
+        path = self.dest_root / "agent-framework/routing.json"
+        path.parent.mkdir(parents=True)
+        for overlay in (None, REPO_ROOT / "claude/routing.overlay.json"):
+            fresh = resolve_routing(self.source_root, self.test_dir / "fresh", routing_overlay=overlay)
+            stock = json.loads(json.dumps(fresh))
+            stock["version"] = 19
+            stock["providers"]["claude"]["model"] = "claude-opus-5-5"
+            for name in ("claude-opus", "claude-opus-high"):
+                stock["profiles"][name]["model"] = "claude-opus-5-5"
+            for name in ("claude-sonnet", "claude-sonnet-high"):
+                stock["profiles"][name]["model"] = "claude-sonnet-5-5"
+            with self.subTest(host=overlay, case="stock"):
+                path.write_text(json.dumps(stock), encoding="utf-8")
+                result = resolve_routing(self.source_root, self.dest_root, routing_overlay=overlay)
+                self.assertEqual(result, fresh)
+                self.assertEqual(result["profiles"]["agy-opus"]["model"], "claude-opus-5-5-medium")
+                self.assertEqual(result["profiles"]["agy-sonnet"]["model"], "claude-sonnet-5-5-medium")
+            with self.subTest(host=overlay, case="operator choices"):
+                saved = json.loads(json.dumps(stock))
+                saved["profiles"]["claude-opus"]["model"] = "opus"
+                saved["profiles"]["claude-sonnet"]["model"] = "sonnet"
+                saved["profiles"]["claude-sonnet-high"].update(effort="medium", enabled=False)
+                saved["profiles"]["my-opus"] = {"provider": "claude", "model": "claude-opus-5-5", "effort": "high"}
+                saved["profiles"].pop("claude-haiku")
+                saved["activities"] = {"planning": ["claude-opus", "my-opus"]}
+                path.write_text(json.dumps(saved), encoding="utf-8")
+                result = resolve_routing(self.source_root, self.dest_root, routing_overlay=overlay)
+                self.assertEqual(result["profiles"]["claude-opus"]["model"], "opus")
+                self.assertEqual(result["profiles"]["claude-sonnet"]["model"], "sonnet")
+                self.assertEqual(result["profiles"]["claude-sonnet-high"],
+                                 {**saved["profiles"]["claude-sonnet-high"], "model": "claude-sonnet-5-6"})
+                self.assertEqual(result["profiles"]["my-opus"], saved["profiles"]["my-opus"])
+                self.assertEqual(result["activities"]["planning"], ["claude-opus", "my-opus"])
+            for version in (20, 99):
+                with self.subTest(host=overlay, case="later explicit 5.5", version=version):
+                    saved = json.loads(json.dumps(stock))
+                    saved["version"] = version
+                    path.write_text(json.dumps(saved), encoding="utf-8")
+                    self.assertEqual(resolve_routing(self.source_root, self.dest_root, routing_overlay=overlay), saved)
 
     def test_v5_global_900_migrates_gemini_lifecycle_defaults_only(self):
         install_framework(codex_home=str(self.dest_root), source=str(self.source_root))
@@ -891,7 +959,7 @@ class TestInstallFramework(unittest.TestCase):
         routing_path.write_text(json.dumps(data), encoding="utf-8")
         install_framework(codex_home=str(self.dest_root), source=str(self.source_root))
         migrated = json.loads(routing_path.read_text(encoding="utf-8"))
-        self.assertEqual(migrated["version"], 19)
+        self.assertEqual(migrated["version"], 20)
         self.assertEqual(migrated["providers"]["gemini"]["timeout_seconds"], 3600)
         self.assertEqual(migrated["providers"]["gemini"]["termination_grace_seconds"], 120)
 
@@ -904,7 +972,7 @@ class TestInstallFramework(unittest.TestCase):
         routing_path.write_text(json.dumps(data), encoding="utf-8")
         install_framework(codex_home=str(self.dest_root), source=str(self.source_root))
         migrated = json.loads(routing_path.read_text(encoding="utf-8"))
-        self.assertEqual(migrated["version"], 19)
+        self.assertEqual(migrated["version"], 20)
         self.assertEqual(migrated["providers"]["gemini"]["timeout_seconds"], 3600)
 
     def test_v6_custom_gemini_timeout_is_preserved(self):
@@ -916,7 +984,7 @@ class TestInstallFramework(unittest.TestCase):
         routing_path.write_text(json.dumps(data), encoding="utf-8")
         install_framework(codex_home=str(self.dest_root), source=str(self.source_root))
         migrated = json.loads(routing_path.read_text(encoding="utf-8"))
-        self.assertEqual(migrated["version"], 19)
+        self.assertEqual(migrated["version"], 20)
         self.assertEqual(migrated["providers"]["gemini"]["timeout_seconds"], 2700)
 
     def test_preserved_routing_fills_missing_universal_heartbeats_only(self):
@@ -1291,7 +1359,7 @@ class TestInstallFramework(unittest.TestCase):
         install_framework(codex_home=str(self.dest_root), source=str(self.source_root))
         routing_path = self.dest_root / "agent-framework" / "routing.json"
         routing = json.loads(routing_path.read_text(encoding="utf-8"))
-        self.assertEqual(routing.get("version"), 19)
+        self.assertEqual(routing.get("version"), 20)
         self.assertIn("gemini", routing["providers"])
         self.assertIn("claude", routing["providers"])
         self.assertNotIn("deepseek", routing["providers"])
@@ -1318,10 +1386,10 @@ class TestInstallFramework(unittest.TestCase):
 
         install_framework(str(self.dest_root), source=str(self.source_root), refresh_routing=False)
         upgraded_v4 = json.loads(routing_path.read_text(encoding="utf-8"))
-        self.assertEqual(upgraded_v4.get("version"), 19)
+        self.assertEqual(upgraded_v4.get("version"), 20)
         self.assertNotIn("deepseek", upgraded_v4["providers"])
         self.assertEqual(upgraded_v4["providers"]["gemini"]["model"], "gemini-custom-ultra")
-        self.assertEqual(upgraded_v4["providers"]["claude"]["model"], "claude-opus-5-5")
+        self.assertEqual(upgraded_v4["providers"]["claude"]["model"], "claude-opus-5-6")
         self.assertEqual(upgraded_v4["custom_field"], "custom_v4_value")
         self.assertEqual(quota.read_bytes(), original_quota)
 
@@ -1331,14 +1399,14 @@ class TestInstallFramework(unittest.TestCase):
             "providers": {
                 "gemini": {"executable": "agy", "model": "gemini-2.5-pro", "timeout_seconds": 3600},
                 "deepseek": {"executable": "codex", "model": "deepseek-flash", "enabled": True},
-                "claude": {"executable": "/custom/claude", "model": "claude-opus-5-5", "effort": "high"},
+                "claude": {"executable": "/custom/claude", "model": "claude-opus-5-6", "effort": "high"},
             },
             "custom_v8_setting": 42,
         }
         routing_path.write_text(json.dumps(v8_data, indent=2), encoding="utf-8")
         install_framework(str(self.dest_root), source=str(self.source_root), refresh_routing=False)
         upgraded_v8 = json.loads(routing_path.read_text(encoding="utf-8"))
-        self.assertEqual(upgraded_v8.get("version"), 19)
+        self.assertEqual(upgraded_v8.get("version"), 20)
         self.assertNotIn("deepseek", upgraded_v8["providers"])
         self.assertEqual(upgraded_v8["providers"]["gemini"]["model"], "gemini-2.5-pro")
         self.assertEqual(upgraded_v8["providers"]["claude"]["executable"], "/custom/claude")
@@ -1356,7 +1424,7 @@ class TestInstallFramework(unittest.TestCase):
         second_installed_bytes = routing_path.read_bytes()
         self.assertEqual(first_installed_bytes, second_installed_bytes)
         routing = json.loads(routing_path.read_text(encoding="utf-8"))
-        self.assertEqual(routing.get("version"), 19)
+        self.assertEqual(routing.get("version"), 20)
         self.assertNotIn("deepseek", routing["providers"])
 
     def test_retired_custom_credential_stays_filtered_after_upgrade(self):
@@ -1422,7 +1490,7 @@ class TestInstallFramework(unittest.TestCase):
         routing_path = self.dest_root / "agent-framework/routing.json"
         self.assertTrue(routing_path.exists())
         routing = json.loads(routing_path.read_text(encoding="utf-8"))
-        self.assertEqual(routing.get("version"), 19)
+        self.assertEqual(routing.get("version"), 20)
         self.assertNotIn("deepseek", routing["providers"])
         self.assertIn("gemini", routing["providers"])
         self.assertIn("claude", routing["providers"])
@@ -1591,7 +1659,7 @@ class TestInstallFramework(unittest.TestCase):
         # 1. Missing structured_thinking activity
         routing["activities"].pop("structured_thinking", None)
         # 2. Custom chain on implementation
-        routing["activities"]["implementation"] = ["openai-sol"]
+        routing["activities"]["implementation"] = ["openai-astra-medium"]
         # 3. Custom provider setting and existing quota evidence
         routing["providers"]["openai"]["custom_timeout"] = 9999
         routing_path.write_text(json.dumps(routing, indent=2), encoding="utf-8")
@@ -1606,10 +1674,10 @@ class TestInstallFramework(unittest.TestCase):
         # Missing activity added with packaged defaults
         self.assertIn("structured_thinking", resolved["activities"])
         self.assertEqual(resolved["activities"]["structured_thinking"],
-                         ["claude-sonnet", "agy-sonnet", "openai-sol", "gemini-neon-high",
+                         ["claude-sonnet", "agy-sonnet", "openai-astra-medium", "gemini-neon-high",
                           "gemini-hydrogen", "muse-wonder"])
         # Custom chain preserved
-        self.assertEqual(resolved["activities"]["implementation"], ["openai-sol"])
+        self.assertEqual(resolved["activities"]["implementation"], ["openai-astra-medium"])
         # Provider customization and quota bytes preserved
         self.assertEqual(resolved["providers"]["openai"]["custom_timeout"], 9999)
         self.assertEqual(quota_path.read_bytes(), quota_bytes)
@@ -1621,7 +1689,7 @@ class TestInstallFramework(unittest.TestCase):
         routing_path = self.dest_root / "agent-framework/routing.json"
         config = json.loads(routing_path.read_text(encoding="utf-8"))
 
-        self.assertEqual(config.get("version"), 19)
+        self.assertEqual(config.get("version"), 20)
         self.assertEqual(config["profiles"]["gemini-hydrogen"], {
             "provider": "gemini",
             "model": "gemini-4-hydrogen-medium",
@@ -1646,27 +1714,27 @@ class TestInstallFramework(unittest.TestCase):
         self.assertEqual(config["activities"]["implementation"], [
             "gemini-hydrogen",
             "agy-sonnet",
-            "muse-wonder",
             "claude-sonnet",
-            "openai-sol",
+            "openai-astra-medium",
             "gemini-neon-orchestrator",
             "gemini-neon",
             "gemini-helium-high",
+            "muse-wonder",
         ])
 
         # 2. Fresh Claude overlay routing resolution
         claude_root = self.test_dir / "target_claude"
         claude_config = resolve_routing(self.source_root, claude_root,
                                         routing_overlay=REPO_ROOT / "claude/routing.overlay.json")
-        self.assertEqual(claude_config.get("version"), 19)
+        self.assertEqual(claude_config.get("version"), 20)
         self.assertEqual(claude_config["activities"]["implementation"], [
             "gemini-hydrogen",
-            "muse-wonder",
             "claude-sonnet",
-            "openai-luna",
+            "openai-astra-low",
             "gemini-neon-orchestrator",
             "gemini-neon",
             "gemini-helium-high",
+            "muse-wonder",
         ])
 
         high_activities = {
@@ -1716,7 +1784,9 @@ class TestInstallFramework(unittest.TestCase):
                         expected.insert(expected.index("gemini-hydrogen"), "gemini-helium")
                     elif activity == "implementation":
                         expected.append("gemini-helium-high")
-                    self.assertEqual(chain, without_retired(expected))
+                    # v20 renames the OpenAI routes and puts Muse after every subscription.
+                    muse_last = lambda names: sorted(without_retired(names), key=lambda p: p.startswith("muse-"))
+                    self.assertEqual(chain, muse_last(expected))
                     self.assertEqual(len(chain), len(set(chain)))
                     # Exactly one standalone Neon per activity; relative order of v16 profiles retained.
                     neon_standalone = [p for p in chain if p in ("gemini-neon", "gemini-neon-high")]
@@ -1724,7 +1794,7 @@ class TestInstallFramework(unittest.TestCase):
                     non_neon = [p for p in chain
                                 if p not in helium_profiles and
                                 p not in ("gemini-neon", "gemini-neon-high", "gemini-neon-orchestrator")]
-                    self.assertEqual(non_neon, without_retired(previous[activity]))
+                    self.assertEqual(non_neon, muse_last(previous[activity]))
                     for flash, hydrogen, effort in (
                         ('gemini-flash', 'gemini-hydrogen', 'medium'),
                         ('gemini-flash-high', 'gemini-hydrogen-high', 'high'),
@@ -1771,7 +1841,7 @@ class TestInstallFramework(unittest.TestCase):
                 upgraded = json.loads(path.read_text())
                 self.assertEqual(upgraded['activities'], fresh['activities'])
                 self.assertEqual(upgraded['profiles'], fresh['profiles'])
-                self.assertEqual(upgraded['version'], 19)
+                self.assertEqual(upgraded['version'], 20)
                 self.assertEqual(upgraded['providers']['gemini']['executable'], 'operator-agy')
                 self.assertEqual(upgraded['providers']['gemini']['timeout_seconds'], 1234)
                 before = path.read_bytes()
@@ -1836,8 +1906,8 @@ class TestInstallFramework(unittest.TestCase):
                                     if retired:
                                         self.assertNotIn(flash, result['activities'][activity])
                                 else:
-                                    expected = [p for p in chain if p not in V18_GEMINI_MODELS or
-                                                (p == flash == profile and not retired)]
+                                    expected = renamed([p for p in chain if p not in V18_GEMINI_MODELS or
+                                                (p == flash == profile and not retired)])
                                     self.assertEqual(result['activities'][activity], expected)
                                 path.write_text(json.dumps(result))
                                 self.assertEqual(resolve_routing(self.source_root, self.dest_root,
@@ -1874,7 +1944,7 @@ class TestInstallFramework(unittest.TestCase):
                         else:
                             expected = fresh['activities']
                         self.assertEqual(result['activities'], expected)
-                        self.assertEqual(result['version'], max(version, 19))
+                        self.assertEqual(result['version'], max(version, 20))
                         path.write_text(json.dumps(result))
                         self.assertEqual(resolve_routing(self.source_root, self.dest_root,
                                                         routing_overlay=overlay), result)
@@ -1888,7 +1958,7 @@ class TestInstallFramework(unittest.TestCase):
             "version": 5,
             "providers": {
                 "gemini": {"executable": "agy", "model": "gemini-3.8-flash-medium", "timeout_seconds": 3600},
-                "claude": {"executable": "claude", "model": "claude-opus-5-5", "effort": "medium"},
+                "claude": {"executable": "claude", "model": "claude-opus-5-6", "effort": "medium"},
                 "muse": {"executable": "muse", "model": "muse-wonder-1.0", "effort": "medium"},
                 "openai": {"executable": "codex", "model": "gpt-6.1-sol", "effort": "medium"}
             }
@@ -1896,17 +1966,17 @@ class TestInstallFramework(unittest.TestCase):
         routing_path.write_text(json.dumps(v5_data, indent=2), encoding="utf-8")
         install_framework(str(self.dest_root), source=str(self.source_root), refresh_routing=False)
         upgraded_v5 = json.loads(routing_path.read_text(encoding="utf-8"))
-        self.assertEqual(upgraded_v5.get("version"), 19)
+        self.assertEqual(upgraded_v5.get("version"), 20)
         self.assertEqual(upgraded_v5["providers"]["gemini"]["model"], "gemini-4-hydrogen-medium")
         self.assertEqual(upgraded_v5["activities"]["implementation"], [
             "gemini-hydrogen",
             "agy-sonnet",
-            "muse-wonder",
             "claude-sonnet",
-            "openai-sol",
+            "openai-astra-medium",
             "gemini-neon-orchestrator",
             "gemini-neon",
             "gemini-helium-high",
+            "muse-wonder",
         ])
 
         # Case B: Untouched v12 standard Codex chain
@@ -1921,18 +1991,18 @@ class TestInstallFramework(unittest.TestCase):
         routing_path.write_text(json.dumps(v12_config, indent=2), encoding="utf-8")
         install_framework(str(self.dest_root), source=str(self.source_root), refresh_routing=False)
         upgraded_v12 = json.loads(routing_path.read_text(encoding="utf-8"))
-        self.assertEqual(upgraded_v12.get("version"), 19)
+        self.assertEqual(upgraded_v12.get("version"), 20)
         self.assertEqual(upgraded_v12["providers"]["gemini"]["model"], "gemini-4-hydrogen-medium")
         self.assertIn("gemini-hydrogen", upgraded_v12["profiles"])
         self.assertEqual(upgraded_v12["activities"]["implementation"], [
             "gemini-hydrogen",
             "agy-sonnet",
-            "muse-wonder",
             "claude-sonnet",
-            "openai-sol",
+            "openai-astra-medium",
             "gemini-neon-orchestrator",
             "gemini-neon",
             "gemini-helium-high",
+            "muse-wonder",
         ])
 
         # Case C: Untouched v13 standard Claude chain
@@ -1946,15 +2016,15 @@ class TestInstallFramework(unittest.TestCase):
         routing_path.write_text(json.dumps(v13_config, indent=2), encoding="utf-8")
         upgraded_v13 = resolve_routing(self.source_root, self.dest_root,
                                       routing_overlay=REPO_ROOT / 'claude/routing.overlay.json')
-        self.assertEqual(upgraded_v13.get("version"), 19)
+        self.assertEqual(upgraded_v13.get("version"), 20)
         self.assertEqual(upgraded_v13["activities"]["implementation"], [
             "gemini-hydrogen",
-            "muse-wonder",
             "claude-sonnet",
-            "openai-luna",
+            "openai-astra-low",
             "gemini-neon-orchestrator",
             "gemini-neon",
             "gemini-helium-high",
+            "muse-wonder",
         ])
 
     def test_v14_preserves_unused_custom_hydrogen_profiles(self):
@@ -2006,7 +2076,7 @@ class TestInstallFramework(unittest.TestCase):
                     expected = V16_ACTIVITY_DEFAULTS['implementation'][1:]
                 elif version >= 17:
                     expected = V17_ACTIVITY_DEFAULTS['implementation'][1:]
-                self.assertEqual(upgraded['activities']['implementation'], [p for p in expected if p != 'gemini-argon'])
+                self.assertEqual(upgraded['activities']['implementation'], renamed([p for p in expected if p != 'gemini-argon']))
                 self.assertEqual(upgraded['profiles']['gemini-flash']['model'], 'operator-flash')
 
     def test_version_and_host_exact_defaults_and_cross_version_choices(self):
@@ -2157,7 +2227,7 @@ class TestInstallFramework(unittest.TestCase):
         install_framework(str(self.dest_root), source=str(self.source_root), refresh_routing=False)
         upgraded = json.loads(routing_path.read_text(encoding="utf-8"))
         self.assertEqual(upgraded["activities"]["implementation"],
-                         ["muse-wonder", "claude-sonnet", "openai-sol"])
+                         ["muse-wonder", "claude-sonnet", "openai-astra-medium"])
         self.assertEqual(quota_path.read_bytes(), quota_bytes)
 
         # 3. Custom Flash profile
@@ -2172,7 +2242,7 @@ class TestInstallFramework(unittest.TestCase):
         upgraded = json.loads(routing_path.read_text(encoding="utf-8"))
         self.assertEqual(upgraded["profiles"]["gemini-flash"]["model"], "gemini-3.8-flash-custom")
         self.assertEqual(upgraded["activities"]["implementation"], [
-            "gemini-flash", "muse-wonder", "claude-sonnet", "openai-sol"
+            "gemini-flash", "muse-wonder", "claude-sonnet", "openai-astra-medium"
         ])
         self.assertEqual(quota_path.read_bytes(), quota_bytes)
 
@@ -2186,7 +2256,7 @@ class TestInstallFramework(unittest.TestCase):
         upgraded = json.loads(routing_path.read_text(encoding="utf-8"))
         self.assertEqual(upgraded["providers"]["gemini"]["model"], "gemini-custom-pin")
         self.assertEqual(upgraded["activities"]["implementation"], [
-            "muse-wonder", "claude-sonnet", "openai-sol"
+            "muse-wonder", "claude-sonnet", "openai-astra-medium"
         ])
 
         # Pre-v12 custom provider pin preserves custom model in gemini-flash, does not promote hydrogen
@@ -2194,7 +2264,7 @@ class TestInstallFramework(unittest.TestCase):
             "version": 4,
             "providers": {
                 "gemini": {"executable": "agy", "model": "gemini-custom-v4", "timeout_seconds": 3600},
-                "claude": {"executable": "claude", "model": "claude-opus-5-5", "effort": "medium"},
+                "claude": {"executable": "claude", "model": "claude-opus-5-6", "effort": "medium"},
                 "muse": {"executable": "muse", "model": "muse-wonder-1.0", "effort": "medium"},
                 "openai": {"executable": "codex", "model": "gpt-6.1-sol", "effort": "medium"}
             }
@@ -2204,7 +2274,7 @@ class TestInstallFramework(unittest.TestCase):
         upgraded_v4 = json.loads(routing_path.read_text(encoding="utf-8"))
         self.assertEqual(upgraded_v4["profiles"]["gemini-flash"]["model"], "gemini-custom-v4")
         self.assertEqual(upgraded_v4["activities"]["implementation"], [
-            "gemini-flash", "muse-wonder", "claude-sonnet", "openai-sol"
+            "gemini-flash", "muse-wonder", "claude-sonnet", "openai-astra-medium"
         ])
 
         # 5. Custom Hydrogen profile contents retained
@@ -2239,7 +2309,7 @@ class TestInstallFramework(unittest.TestCase):
         install_framework(str(self.dest_root), source=str(self.source_root), refresh_routing=False)
         self.assertEqual(routing_path.read_bytes(), first_bytes)
         reinstalled = json.loads(routing_path.read_text(encoding="utf-8"))
-        self.assertEqual(reinstalled["activities"]["implementation"], ["openai-sol", "gemini-hydrogen"])
+        self.assertEqual(reinstalled["activities"]["implementation"], ["openai-astra-medium", "gemini-hydrogen"])
 
         # 8. Future version preserved
         config = json.loads(routing_path.read_text(encoding="utf-8"))
@@ -2308,8 +2378,10 @@ class TestInstallFramework(unittest.TestCase):
                     with mock.patch("builtins.print"):
                         install_framework(source=str(self.source_root), **kwargs)
                     upgraded = json.loads(path.read_text(encoding="utf-8"))
-                    self.assertEqual(upgraded["version"], 19)
-                    self.assertEqual(upgraded["activities"], fresh["activities"])
+                    self.assertEqual(upgraded["version"], 20)
+                    # Saved v18 chains keep their order; older stock chains take today's.
+                    self.assertEqual(upgraded["activities"], fresh["activities"] if version < 18 else {
+                        name: without_retired(chain) for name, chain in stock_activities.items()})
                     self.assertEqual(upgraded["profiles"], fresh["profiles"])
                     self.assertEqual(upgraded["providers"]["gemini"]["model"], "gemini-4-hydrogen-medium")
                     self.assertNotIn("effort", upgraded["profiles"]["gemini-neon-orchestrator"])
@@ -2329,11 +2401,15 @@ class TestInstallFramework(unittest.TestCase):
                     path = self.dest_root / "agent-framework/routing.json"
                     path.parent.mkdir(parents=True, exist_ok=True)
                     saved = resolve_routing(self.source_root, self.test_dir / "fresh", routing_overlay=overlay)
+                    saved["version"] = version
                     historical_gemini(saved)
                     saved.update(version=version, activities=dict(stock))
                     saved["providers"]["gemini"].update(model=legacy_model, effort="low",
                                                         timeout_seconds=1777, operator_setting="keep")
                     profiles = saved["profiles"]
+                    if version == 99:
+                        # A newer file already has every current profile.
+                        profiles.update({name: value for name, value in upgraded_profiles({}).items()})
                     profiles["gemini-flash"] = {"provider": "gemini", "model": "operator-flash"}
                     profiles["gemini-argon-high"] = {"provider": "openai", "model": "operator-sol"}
                     profiles["gemini-helium"]["model"] = "operator-helium"
@@ -2359,11 +2435,11 @@ class TestInstallFramework(unittest.TestCase):
                         self.assertEqual(result, saved)
                     else:
                         removed = {*retired_aliases, "gemini-flash-high", "gemini-argon"}
-                        self.assertEqual(result["version"], 19)
-                        self.assertEqual(result["profiles"], {name: value for name, value in profiles.items()
-                                                              if name not in removed})
+                        self.assertEqual(result["version"], 20)
+                        self.assertEqual(result["profiles"], upgraded_profiles({
+                            name: value for name, value in profiles.items() if name not in removed}))
                         self.assertEqual(result["activities"], {
-                            name: [profile for profile in chain if profile not in removed]
+                            name: renamed([profile for profile in chain if profile not in removed])
                             for name, chain in saved["activities"].items()
                         })
                         expected_model = "gemini-4-hydrogen-medium" if legacy_model != "operator-pin" else legacy_model
@@ -2386,12 +2462,12 @@ class TestInstallFramework(unittest.TestCase):
         path.parent.mkdir(parents=True)
         for overlay in (None, REPO_ROOT / "claude/routing.overlay.json"):
             fresh = resolve_routing(self.source_root, self.test_dir / "fresh", routing_overlay=overlay)
-            for version in (11, 17, 18, 19):
+            for version in (11, 17, 18, 19, 20):
                 for model, effort in (("gemini-3.8-flash-high", "high"),
                                       ("gemini-3.8-flash-medium", "high"),
                                       ("gemini-4-argon-low", "low"),
                                       ("gemini-4-hydrogen-medium", "medium")):
-                    if version == 19 and model != "gemini-4-hydrogen-medium":
+                    if version >= 19 and model != "gemini-4-hydrogen-medium":
                         continue
                     with self.subTest(host=overlay, version=version, model=model, effort=effort):
                         saved = json.loads(json.dumps(fresh))
@@ -2469,7 +2545,7 @@ class TestInstallFramework(unittest.TestCase):
                                 path.write_text(json.dumps(saved), encoding="utf-8")
 
                                 upgraded = resolve_routing(self.source_root, self.dest_root, routing_overlay=overlay)
-                                self.assertEqual(upgraded["version"], 19)
+                                self.assertEqual(upgraded["version"], 20)
                                 self.assertEqual(upgraded["activities"], expected)
                                 self.assertEqual(upgraded["profiles"], saved["profiles"])
                                 path.write_text(json.dumps(upgraded), encoding="utf-8")
@@ -2492,9 +2568,12 @@ class TestInstallFramework(unittest.TestCase):
                 path.write_text(json.dumps(saved), encoding="utf-8")
 
                 upgraded = resolve_routing(self.source_root, self.dest_root, routing_overlay=overlay)
-                self.assertEqual(upgraded["version"], 19)
-                self.assertEqual(upgraded["activities"], {name: without_retired(chain)
-                                                         for name, chain in saved["activities"].items()})
+                self.assertEqual(upgraded["version"], 20)
+                # The customized Hydrogen profile protects every chain that used it.
+                protected = {name for name, chain in v17.items() if "gemini-hydrogen" in chain} | {"exploration"}
+                self.assertEqual(upgraded["activities"], {
+                    name: without_retired(chain) if name in protected else fresh["activities"][name]
+                    for name, chain in saved["activities"].items()})
                 self.assertEqual(upgraded["profiles"], saved["profiles"])
                 self.assertEqual(upgraded["providers"]["gemini"], {
                     **saved["providers"]["gemini"], "model": "gemini-4-hydrogen-medium",
@@ -2510,19 +2589,73 @@ class TestInstallFramework(unittest.TestCase):
                     "implementation": without_retired(v17["implementation"]),
                 })
 
+    def test_v20_moves_untouched_openai_routes_and_keeps_customized_ones(self):
+        path = self.dest_root / 'agent-framework/routing.json'
+        path.parent.mkdir(parents=True)
+        source = json.loads((self.source_root / 'routing.example.json').read_text(encoding='utf-8'))
+        for version in (18, 19):
+            with self.subTest(version=version):
+                saved = json.loads(json.dumps(source))
+                saved['version'] = version
+                historical_openai(saved)
+                saved['profiles']['openai-luna']['model'] = 'operator-luna'
+                saved['activities'] = {**saved['activities'],
+                                       'planning': ['openai-sol', 'openai-sol-high', 'openai-astra', 'claude-opus'],
+                                       'verification': ['openai-luna', 'claude-haiku']}
+                path.write_text(json.dumps(saved), encoding='utf-8')
+                result = resolve_routing(self.source_root, self.dest_root)
+                self.assertEqual(result['activities']['planning'],
+                                 ['openai-astra-medium', 'openai-astra', 'claude-opus'])
+                self.assertEqual(result['activities']['verification'], ['openai-luna', 'claude-haiku'])
+                self.assertEqual(result['profiles']['openai-luna']['model'], 'operator-luna')
+                self.assertNotIn('openai-sol', result['profiles'])
+                self.assertEqual(result['profiles']['openai-astra'], source['profiles']['openai-astra'])
+                self.assertEqual(result['providers']['openai']['model'], 'gpt-6.3-astra')
+                path.write_text(json.dumps(result), encoding='utf-8')
+                self.assertEqual(resolve_routing(self.source_root, self.dest_root), result)
+
+    def test_v20_current_file_keeps_operator_profiles_that_reuse_old_names(self):
+        path = self.dest_root / 'agent-framework/routing.json'
+        path.parent.mkdir(parents=True)
+        saved = resolve_routing(self.source_root, self.test_dir / 'fresh')
+        saved['profiles']['openai-sol'] = dict(RETIRED_OPENAI_PROFILES['openai-sol'])
+        saved['activities']['planning'] = ['openai-sol', 'claude-opus']
+        path.write_text(json.dumps(saved), encoding='utf-8')
+        self.assertEqual(resolve_routing(self.source_root, self.dest_root), saved)
+
+    def test_muse_billing_and_priority_settings_are_never_added_to_a_saved_config(self):
+        fresh = resolve_routing(self.source_root, self.test_dir / 'fresh')
+        self.assertEqual((fresh['providers']['muse']['auth_mode'], fresh['providers']['muse']['last_resort']),
+                         ('api', True))
+        for chain in fresh['activities'].values():
+            muse = [fresh['profiles'][name]['provider'] == 'muse' for name in chain]
+            self.assertEqual(muse, sorted(muse))
+        path = self.dest_root / 'agent-framework/routing.json'
+        path.parent.mkdir(parents=True)
+        for version in (12, 19, 20):
+            with self.subTest(version=version):
+                saved = json.loads(json.dumps(fresh))
+                saved['version'] = version
+                for key in ('auth_mode', 'last_resort'):
+                    saved['providers']['muse'].pop(key)
+                path.write_text(json.dumps(saved), encoding='utf-8')
+                muse = resolve_routing(self.source_root, self.dest_root)['providers']['muse']
+                self.assertNotIn('auth_mode', muse)
+                self.assertNotIn('last_resort', muse)
+
     def test_v17_migration_compares_effective_model_efforts(self):
         source = self.source_root / 'routing.example.json'
         original = source.read_bytes()
         target = self.dest_root / 'agent-framework/routing.json'
         target.parent.mkdir(parents=True, exist_ok=True)
-        for profile, activity in (('openai-sol', 'planning'),
+        for profile, activity in (('openai-astra-medium', 'planning'),
                                   ('gemini-neon-orchestrator', 'implementation_complex')):
             with self.subTest(profile=profile):
                 packaged = json.loads(original)
                 saved = json.loads(original)
                 saved.update(version=16, activities=V16_ACTIVITY_DEFAULTS)
                 historical_gemini(saved)
-                if profile == 'openai-sol':
+                if profile == 'openai-astra-medium':
                     packaged['profiles'][profile].pop('effort')
                 else:
                     saved['profiles'][profile]['effort'] = None
@@ -2530,7 +2663,8 @@ class TestInstallFramework(unittest.TestCase):
                 target.write_text(json.dumps(saved), encoding='utf-8')
                 upgraded = resolve_routing(self.source_root, self.dest_root)
                 self.assertEqual(upgraded['activities'][activity], packaged['activities'][activity])
-                self.assertEqual(upgraded['profiles'][profile], saved['profiles'][profile])
+                self.assertEqual(upgraded['profiles'][profile],
+                                 saved['profiles'].get(profile, packaged['profiles'][profile]))
 
     def test_v17_scoped_custom_or_disabled_neon_and_unused_candidate_preservation(self):
         """Customized/disabled Neon profiles block only activities that add them and never activate on missing chains."""
@@ -2566,7 +2700,7 @@ class TestInstallFramework(unittest.TestCase):
                         path.write_text(json.dumps(config), encoding="utf-8")
 
                         result = resolve_routing(self.source_root, self.dest_root, routing_overlay=overlay)
-                        self.assertEqual(result["version"], 19)
+                        self.assertEqual(result["version"], 20)
                         self.assertEqual(result["profiles"][neon_profile], saved_profile)
                         self.assertEqual(result["profiles"]["unused-candidate"], config["profiles"]["unused-candidate"])
                         for activity, fresh_chain in fresh["activities"].items():
@@ -2610,7 +2744,7 @@ class TestInstallFramework(unittest.TestCase):
 
         install_framework(str(self.dest_root), source=str(self.source_root))
         upgraded = json.loads(path.read_text(encoding="utf-8"))
-        self.assertEqual(upgraded["version"], 19)
+        self.assertEqual(upgraded["version"], 20)
         self.assertEqual(upgraded["activities"]["exploration"], without_retired(pilot_exploration))
         self.assertEqual(upgraded["activities"]["planning"], without_retired(custom_planning))
         for activity, expected in fresh["activities"].items():

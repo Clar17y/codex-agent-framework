@@ -29,7 +29,7 @@ class CoverageContractTests(unittest.TestCase):
                      "owned_paths": [], "validation": [], "instructions_files": []}
         self.config = {"providers": {
             "gemini": {"executable": "not-a-real-program", "model": "gemini-4-hydrogen-medium"},
-            "claude": {"executable": "not-a-real-program", "model": "claude-opus-5-5"}}}
+            "claude": {"executable": "not-a-real-program", "model": "claude-opus-5-6"}}}
 
     def item(self, **updates):
         return {"invariant": "A plan is not execution evidence",
@@ -169,7 +169,7 @@ class CoverageContractTests(unittest.TestCase):
         result, code = self.execute("review")
         self.assertEqual(code, 0)
         command = result["command"]
-        self.assertEqual(command[command.index("--model") + 1], "claude-opus-5-5")
+        self.assertEqual(command[command.index("--model") + 1], "claude-opus-5-6")
         self.assertEqual(command[command.index("--tools") + 1], "Read,Glob,Grep")
         self.assertIn("--strict-mcp-config", command)
         self.assertIn("--dangerously-skip-permissions", command)
@@ -210,7 +210,7 @@ class AntigravityQuotaTests(unittest.TestCase):
                             found, error = runner.quota_state(self.root, "gemini", variant)
                             self.assertIsNone(error)
                             self.assertEqual(found is not None, other == family)
-                    self.assertEqual(runner.quota_state(self.root, "claude", "claude-opus-5-5"), (None, None))
+                    self.assertEqual(runner.quota_state(self.root, "claude", "claude-opus-5-6"), (None, None))
             # Remove only this test's generated fixture before the next family.
             runner.quota_path(self.root, "gemini", family).unlink()
 
@@ -257,7 +257,7 @@ class AntigravityQuotaTests(unittest.TestCase):
 
     def test_direct_claude_subscription_limit_does_not_block_antigravity(self):
         path = self.root / "claude-quota.json"
-        runner.write_json(path, {"model": "claude-opus-5-5", "retry_at": time.time()+1000})
+        runner.write_json(path, {"model": "claude-opus-5-6", "retry_at": time.time()+1000})
         before = path.read_bytes()
         for models in self.MODELS.values():
             for model in models:
@@ -389,7 +389,7 @@ class ProviderTests(unittest.TestCase):
         self.config = self.root / "config.json"
         self.settings = {"providers": {
             "gemini": {"executable": [sys.executable, str(self.fake)], "model": "gemini-4-hydrogen-medium", "heartbeat_seconds": 0},
-            "claude": {"executable": [sys.executable, str(self.fake)], "model": "claude-opus-5-5"}},
+            "claude": {"executable": [sys.executable, str(self.fake)], "model": "claude-opus-5-6"}},
             "timeout_seconds": 5,
             "heartbeat_seconds": 0}
         self.args = argparse.Namespace(role="implement", workspace=str(self.root), task_file=str(self.task),
@@ -910,15 +910,15 @@ class ProviderTests(unittest.TestCase):
         first, code = self.run_provider()
         self.assertEqual(code, 20)
         self.assertFalse(first["cached"])
-        self.assertEqual(first["fallback"], {"model": "gpt-6-luna", "effort": "medium"})
+        self.assertEqual(first["fallback"], {"model": "gpt-6.3-astra", "effort": "low"})
         self.settings["providers"]["gemini"]["executable"] = "not-a-real-program"
         second, code = self.run_provider()
         self.assertEqual(code, 20)
         self.assertTrue(second["cached"])
 
     def test_gemini_quota_fallback_direct_to_luna_with_legacy_deepseek_configurations(self):
-        """Gemini quota fallback unconditionally routes directly to gpt-6-luna medium across enabled, disabled, and missing DeepSeek configs."""
-        expected_luna = {"model": "gpt-6-luna", "effort": "medium"}
+        """Gemini quota fallback unconditionally routes directly to gpt-6.3-astra low across enabled, disabled, and missing DeepSeek configs."""
+        expected_fallback = {"model": "gpt-6.3-astra", "effort": "low"}
 
         # 1. Direct unit test of runner.quota_fallback with legacy config variations
         configs = [
@@ -933,7 +933,7 @@ class ProviderTests(unittest.TestCase):
         ]
         for cfg in configs:
             with self.subTest(config=cfg):
-                self.assertEqual(runner.quota_fallback("gemini", cfg), expected_luna)
+                self.assertEqual(runner.quota_fallback("gemini", cfg), expected_fallback)
 
         # 2. End-to-end provider run with simulated quota exhaustion across legacy config states
         self.fake_result({"error": {"code": "QUOTA_EXHAUSTED", "message": "Daily quota exhausted"}})
@@ -947,7 +947,7 @@ class ProviderTests(unittest.TestCase):
         res_enabled, code_enabled = self.run_provider()
         self.assertEqual(code_enabled, 20)
         self.assertEqual(res_enabled["status"], "fallback_required")
-        self.assertEqual(res_enabled["fallback"], expected_luna)
+        self.assertEqual(res_enabled["fallback"], expected_fallback)
 
         # Clear quota file between runs
         quota_file = self.root / "state" / "gemini-quota.json"
@@ -959,7 +959,7 @@ class ProviderTests(unittest.TestCase):
         res_disabled, code_disabled = self.run_provider()
         self.assertEqual(code_disabled, 20)
         self.assertEqual(res_disabled["status"], "fallback_required")
-        self.assertEqual(res_disabled["fallback"], expected_luna)
+        self.assertEqual(res_disabled["fallback"], expected_fallback)
 
         if quota_file.exists():
             quota_file.unlink()
@@ -969,13 +969,13 @@ class ProviderTests(unittest.TestCase):
         res_missing, code_missing = self.run_provider()
         self.assertEqual(code_missing, 20)
         self.assertEqual(res_missing["status"], "fallback_required")
-        self.assertEqual(res_missing["fallback"], expected_luna)
+        self.assertEqual(res_missing["fallback"], expected_fallback)
 
     def test_plain_terminal_quota_fallback(self):
         self.fake.write_text("import sys\nprint('Error: daily usage limit reached',file=sys.stderr)\nsys.exit(1)", encoding="utf-8")
         result, code = self.run_provider()
         self.assertEqual((result["status"], code), ("fallback_required", 20))
-        self.assertEqual(result["fallback"]["effort"], "medium")
+        self.assertEqual(result["fallback"]["effort"], "low")
 
     def test_transient_stderr_not_fallback(self):
         self.fake.write_text("import sys\nprint('Error: 429 Too many requests',file=sys.stderr)\nsys.exit(1)", encoding="utf-8")
@@ -1063,7 +1063,7 @@ class ProviderTests(unittest.TestCase):
     def test_provider_timing_default_is_gemini_specific(self):
         config = {"providers": {
             "gemini": {"model": "gemini-4-hydrogen-medium"},
-            "claude": {"model": "claude-opus-5-5"},
+            "claude": {"model": "claude-opus-5-6"},
             "deepseek": {"model": "deepseek-flash"},
         }}
         self.assertEqual(runner.provider_timing(config, "gemini")[0], 3600)
@@ -1075,7 +1075,7 @@ class ProviderTests(unittest.TestCase):
 
     def test_packaged_global_timeout_remains_authoritative_for_claude_and_deepseek(self):
         config = {"timeout_seconds": 900, "providers": {
-            "claude": {"model": "claude-opus-5-5"},
+            "claude": {"model": "claude-opus-5-6"},
             "deepseek": {"model": "deepseek-flash"},
         }}
         self.assertEqual(runner.provider_timing(config, "claude")[0], 900)
@@ -1243,10 +1243,10 @@ class ProviderTests(unittest.TestCase):
         self.assertNotIn("--permission-prompts", command)
         self.assertIn("--strict-mcp-config", command)
         self.assertNotIn("--fallback-model", command)
-        self.assertEqual(command[command.index("--model") + 1], "claude-opus-5-5")
+        self.assertEqual(command[command.index("--model") + 1], "claude-opus-5-6")
         self.assertEqual(command[command.index("--effort") + 1], "medium")
         self.assertFalse((self.root / "state").exists())
-        for forbidden in ("sonnet", "fable", "opus", "claude-opus-5", "claude-sonnet-5", "claude-fable-5"):
+        for forbidden in ("sonnet", "fable", "opus", "claude-opus-5", "claude-opus-5-5", "claude-sonnet-5", "claude-fable-5"):
             self.settings["providers"]["claude"]["model"] = forbidden
             with self.assertRaises(ValueError):
                 self.run_provider()
@@ -1342,8 +1342,8 @@ class ProviderTests(unittest.TestCase):
         with mock.patch.object(runner.subprocess, "Popen", side_effect=AssertionError("must not launch")):
             result, code = self.run_provider()
         self.assertEqual((result["status"], code), ("fallback_required", 20))
-        self.assertEqual(result["model"], "claude-opus-5-5")
-        self.assertEqual(result["fallback"], {"model": "gpt-6-astra", "effort": "low"})
+        self.assertEqual(result["model"], "claude-opus-5-6")
+        self.assertEqual(result["fallback"], {"model": "gpt-6.3-astra", "effort": "low"})
         self.assertEqual(quota.read_bytes(), original)
 
     def test_cli_quota_set_and_status_without_task(self):
@@ -1990,7 +1990,7 @@ class ProviderTests(unittest.TestCase):
         self.fake_result({"error": {"code": "QUOTA_EXHAUSTED", "message": "Daily quota exhausted"}})
         result, code = self.run_provider()
         self.assertEqual(code, 20)
-        self.assertEqual(result["fallback"], {"model": "gpt-6-luna", "effort": "medium"})
+        self.assertEqual(result["fallback"], {"model": "gpt-6.3-astra", "effort": "low"})
 
     def test_gemini_non_quota_error_without_terminal_envelope_stays_uncertain(self):
         self.settings["providers"]["deepseek"] = {
@@ -2014,7 +2014,7 @@ class ProviderTests(unittest.TestCase):
         )
         result, code = self.run_provider()
         self.assertEqual((result["status"], code), ("provider_error", 1))
-        self.assertEqual(result["fallback"], {"model": "gpt-6-luna", "effort": "medium"})
+        self.assertEqual(result["fallback"], {"model": "gpt-6.3-astra", "effort": "low"})
         self.assertNotIn("fallback_blocked_by_pending", result)
         self.assertEqual(runner.read_json(self.pending_path)["status"], "resolved")
 
@@ -2043,7 +2043,7 @@ class ProviderTests(unittest.TestCase):
         self.assertIn("--verbose", cmd)
         self.assertNotIn("--include-partial-messages", cmd)
         self.assertNotIn("--stream-tokens", cmd)
-        self.assertEqual(cmd[cmd.index("--model") + 1], "claude-opus-5-5")
+        self.assertEqual(cmd[cmd.index("--model") + 1], "claude-opus-5-6")
         self.assertEqual(cmd[cmd.index("--effort") + 1], "medium")
         self.assertIn("--no-session-persistence", cmd)
         self.assertIn("--dangerously-skip-permissions", cmd)
@@ -2404,7 +2404,7 @@ class ProviderTests(unittest.TestCase):
             encoding="utf-8")
         result, code = self.run_provider()
         self.assertEqual((result["status"], code), ("fallback_required", 20))
-        self.assertEqual(result["fallback"]["model"], "gpt-6-astra")
+        self.assertEqual(result["fallback"]["model"], "gpt-6.3-astra")
 
         # 2. Claude Terminal Failure (non-quota)
         self.args.state_dir = str(self.root / "state-claude-err")
@@ -2667,7 +2667,7 @@ class JevGateTests(unittest.TestCase):
                 },
                 "claude": {
                     "executable": [sys.executable, str(self.fake)],
-                    "model": "claude-opus-5-5",
+                    "model": "claude-opus-5-6",
                     "effort": "medium",
                     "heartbeat_seconds": 0
                 }

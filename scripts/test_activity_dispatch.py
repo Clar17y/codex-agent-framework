@@ -8,6 +8,7 @@ import unittest
 from unittest import mock
 import io
 import os
+import shutil
 import re
 import sys
 import time
@@ -43,6 +44,9 @@ class ActivityDispatchTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name).resolve()
         self.config = json.loads((ROOT / "routing.example.json").read_text())
+        # Generic route mechanics use the stored login without the Muse hold;
+        # the packaged policy has its own tests below.
+        self.config["providers"]["muse"].update(auth_mode="stored", last_resort=False)
         self.config_path = self.root / "routing.json"
         self.config_path.write_text(json.dumps(self.config))
         self.task_path = self.root / "task.json"
@@ -66,6 +70,102 @@ class ActivityDispatchTests(unittest.TestCase):
             yield
         finally:
             os.chdir(previous)
+
+    def use_last_resort_muse(self, chain, activity="implementation"):
+        self.config["providers"]["muse"].update(auth_mode="api", last_resort=True)
+        self.config["activities"][activity] = chain
+        runner.write_json(self.config_path, self.config)
+
+    def limit(self, *providers, retry_in=5000):
+        for provider in providers:
+            runner.write_json(self.root / f"state/{provider}-quota.json",
+                              {"provider": provider, "retry_at": time.time() + retry_in})
+
+    def test_last_resort_muse_waits_for_every_subscription_limit(self):
+        self.use_last_resort_muse(["muse-wonder", "openai-astra-low", "claude-sonnet", "gemini-hydrogen"])
+        launches = []
+
+        def fail(args):
+            launches.append(args.profile)
+            return {"status": "provider_error", "terminal_established": True}, 1
+
+        for limited in ((), ("openai",), ("openai", "claude"), ("claude", "gemini"), ("openai", "gemini")):
+            with self.subTest(limited=limited), mock.patch.object(runner, "execute", side_effect=fail):
+                shutil.rmtree(self.root / "state", ignore_errors=True)
+                launches.clear()
+                self.limit(*limited)
+                status, _ = runner.activity_status(self.args("implementation"))
+                self.assertEqual((status["routes"][-1]["profile"], status["routes"][-1]["status"]),
+                                 ("muse-wonder", "held_last_resort"))
+                result, code = runner.dispatch_activity(self.args("implementation"))
+                self.assertEqual((code, result["status"]), (20, "all_routes_unavailable"))
+                self.assertNotIn("muse-wonder", launches)
+                self.assertEqual(len(launches), 3 - len(limited))
+                self.assertEqual(result["attempts"][-1]["status"], "held_last_resort")
+                self.assertEqual(result["attempts"][-1]["waiting_for"], launches)
+
+        shutil.rmtree(self.root / "state")
+        self.limit("openai", "claude", "gemini")
+        status, _ = runner.activity_status(self.args("implementation"))
+        self.assertEqual(status["routes"][-1]["status"], "available_to_try")
+        with mock.patch.object(runner, "execute", return_value=({"status": "completed"}, 0)) as launch:
+            result, code = runner.dispatch_activity(self.args("implementation"))
+        self.assertEqual((code, result["selected"], launch.call_count), (0, "muse-wonder", 1))
+
+        self.limit("claude", retry_in=-1)
+        with mock.patch.object(runner, "execute", side_effect=fail):
+            launches.clear()
+            result, _ = runner.dispatch_activity(self.args("implementation"))
+        self.assertEqual(launches, ["claude-sonnet"])
+
+    def test_last_resort_muse_can_follow_a_limit_reached_during_the_same_dispatch(self):
+        self.use_last_resort_muse(["openai-astra-low", "muse-wonder"])
+        launches = []
+
+        def execute(args):
+            launches.append(args.profile)
+            if args.provider == "openai":
+                self.limit("openai")
+                return {"status": "fallback_required"}, 20
+            return {"status": "completed"}, 0
+
+        with mock.patch.object(runner, "execute", side_effect=execute):
+            result, code = runner.dispatch_activity(self.args("implementation"))
+        self.assertEqual((code, result["selected"], launches), (0, "muse-wonder", ["openai-astra-low", "muse-wonder"]))
+
+    def test_last_resort_muse_needs_both_antigravity_quota_families(self):
+        self.use_last_resort_muse(["gemini-hydrogen", "agy-sonnet", "muse-wonder"])
+        remaining = lambda: runner.subscription_routes_remaining(
+            self.config, self.config["activities"]["implementation"], self.root / "state")
+        with mock.patch.object(runner, "quota_state", side_effect=lambda _dir, _provider, model=None, *_: (
+                ({"retry_at": time.time() + 5000}, None) if "gemini" in model else (None, None))):
+            self.assertEqual(remaining(), ["agy-sonnet"])
+        with mock.patch.object(runner, "quota_state", return_value=(None, "unreadable")):
+            self.assertEqual(remaining(), ["gemini-hydrogen", "agy-sonnet"])
+
+    def test_last_resort_muse_stays_last_after_author_reordering_and_allows_an_explicit_pin(self):
+        chain = ["claude-opus", "muse-wonder", "openai-astra-medium"]
+        self.use_last_resort_muse(chain, "independent_review")
+        launches = []
+
+        def fail(args):
+            launches.append(args.profile)
+            return {"status": "provider_error", "terminal_established": True}, 1
+
+        with mock.patch.object(runner, "execute", side_effect=fail):
+            runner.dispatch_activity(self.args("independent_review"))
+            self.assertEqual(launches, ["openai-astra-medium", "claude-opus"])
+            for pin in ({"provider": "muse"}, {"profile": "muse-wonder"}):
+                launches.clear()
+                runner.dispatch_activity(self.args("independent_review", **pin))
+                self.assertEqual(launches, ["muse-wonder"])
+
+    def test_last_resort_setting_must_be_boolean(self):
+        self.config["providers"]["muse"]["last_resort"] = "yes"
+        runner.write_json(self.config_path, self.config)
+        for operation in (runner.activity_status, runner.dispatch_activity):
+            with self.assertRaisesRegex(ValueError, "last_resort must be a boolean"):
+                operation(self.args("implementation"))
 
     def test_all_activities_have_four_providers_and_registry_is_immutable(self):
         original = copy.deepcopy(self.config)
@@ -182,7 +282,7 @@ class ActivityDispatchTests(unittest.TestCase):
         self.assertFalse((self.root / "state/muse-api-quota.json").exists())
 
     def test_api_limit_does_not_poison_default_activity_routes(self):
-        self.config["activities"]["implementation"] = ["muse-wonder", "muse-full", "openai-luna"]
+        self.config["activities"]["implementation"] = ["muse-wonder", "muse-full", "openai-astra-low"]
         # Use an existing OpenAI profile regardless of the packaged profile name.
         self.config["activities"]["implementation"][-1] = next(n for n, p in self.config["profiles"].items() if p["provider"] == "openai")
         runner.write_json(self.config_path, self.config)
@@ -358,7 +458,7 @@ print(json.dumps({"status":"SUCCESS", "response":"offline complete"}), flush=Tru
         state, error = runner.quota_state(self.root / "state", "gemini", "claude-sonnet-5-5-high")
         self.assertIsNone(error)
         self.assertEqual(state["model_family"], "claude")
-        self.assertEqual(runner.quota_state(self.root / "state", "claude", "claude-opus-5-5"), (None, None))
+        self.assertEqual(runner.quota_state(self.root / "state", "claude", "claude-opus-5-6"), (None, None))
         # A subsequent dispatch uses the persisted cache and never launches Claude.
         with mock.patch.object(runner.Path, "home", return_value=self.root):
             repeat, code = runner.dispatch_activity(self.args("independent_review"))
@@ -485,29 +585,29 @@ print(json.dumps({"status":"SUCCESS", "response":"offline complete"}), flush=Tru
             runner.dispatch_activity(self.args("security_review"))
 
     def test_invalid_chain_and_disabled_profile_fail_before_launch(self):
-        for bad in (["openai-sol", "openai-sol"], ["missing"], ["openai-sol"]):
+        for bad in (["openai-astra-medium", "openai-astra-medium"], ["missing"], ["openai-astra-medium"]):
             config = copy.deepcopy(self.config)
             config["activities"]["planning"] = bad
-            if bad == ["openai-sol"]:
-                config["profiles"]["openai-sol"]["enabled"] = False
+            if bad == ["openai-astra-medium"]:
+                config["profiles"]["openai-astra-medium"]["enabled"] = False
             with self.assertRaises(ValueError):
                 runner.activity_routes(config, "planning")
 
     def test_registry_validator_rejects_unhashable_inputs_with_domain_errors(self):
         for profile_change, chain in (({"provider": ["openai"]}, None),
                                       ({"effort": ["medium"]}, None),
-                                      (None, [["openai-sol"]]),
-                                      (None, [{"profile": "openai-sol"}])):
+                                      (None, [["openai-astra-medium"]]),
+                                      (None, [{"profile": "openai-astra-medium"}])):
             config = copy.deepcopy(self.config)
             if profile_change:
-                config["profiles"]["openai-sol"].update(profile_change)
+                config["profiles"]["openai-astra-medium"].update(profile_change)
             if chain is not None:
                 config["activities"]["planning"] = chain
             with self.subTest(profile_change=profile_change, chain=chain):
                 with self.assertRaises(ValueError):
                     runner.activity_routes(config, "planning")
         config = copy.deepcopy(self.config)
-        config["profiles"][""] = dict(config["profiles"]["openai-sol"])
+        config["profiles"][""] = dict(config["profiles"]["openai-astra-medium"])
         with self.assertRaisesRegex(ValueError, "Invalid profile"):
             runner.activity_routes(config, "implementation")
 
@@ -565,7 +665,7 @@ print(json.dumps({"status":"SUCCESS", "response":"offline complete"}), flush=Tru
             launch.assert_not_called()
 
     def test_auth_account_skip_from_code_or_expired_oauth_text(self):
-        self.config["activities"]["independent_review"] = ["claude-opus", "claude-sonnet", "openai-sol"]
+        self.config["activities"]["independent_review"] = ["claude-opus", "claude-sonnet", "openai-astra-medium"]
         self.config_path.write_text(json.dumps(self.config))
         task = json.loads(self.task_path.read_text())
         task["review"]["author_provider"] = "openai"
@@ -578,7 +678,7 @@ print(json.dumps({"status":"SUCCESS", "response":"offline complete"}), flush=Tru
                 return (failure, 1) if len(launched) == 1 else ({"status": "completed"}, 0)
             with mock.patch.object(runner, "execute", side_effect=fake_execute), mock.patch.object(runner, "quota_state", return_value=(None, None)):
                 result, code = runner.dispatch_activity(self.args("independent_review"))
-            self.assertEqual((code, launched), (0, ["claude-opus", "openai-sol"]))
+            self.assertEqual((code, launched), (0, ["claude-opus", "openai-astra-medium"]))
             self.assertEqual(result["attempts"][1]["status"], "skipped_account_block")
 
     def test_openai_execute_fake_cli_terminal_and_uncertain_writer(self):
@@ -613,7 +713,7 @@ else:
                     "CODEX_THREAD_ID": "host-thread", "CODEX_SESSION_ID": "host-session",
                     "CODEX_TASK_WORKSPACE_VERIFYING_IDENTITY": "host-policy", "CODEX_API_KEY": "override",
                     "FRAMEWORK_PARENT_RUN_ID": "inherited-parent"}):
-                args = self.args(activity, role=role, provider="openai", profile="openai-sol")
+                args = self.args(activity, role=role, provider="openai", profile="openai-astra-medium")
                 result, _ = runner.execute(args)
                 self.assertEqual(result["status"], expected)
                 self.assertEqual(json.loads((self.root / "child-env-names.json").read_text()), ["CODEX_HOME"])
@@ -729,7 +829,7 @@ print(json.dumps({"type":"turn.completed","thread_id":"parent"}), flush=True)
         task = json.loads(self.task_path.read_text())
         task["allow_delegation"] = True
         self.task_path.write_text(json.dumps(task))
-        args = self.args("orchestration", role="review", provider="openai", profile="openai-sol")
+        args = self.args("orchestration", role="review", provider="openai", profile="openai-astra-medium")
         with ThreadPoolExecutor(max_workers=1) as pool:
             future = pool.submit(runner.execute, args)
             directory = runner.workspace_state_dir(Path(args.state_dir), self.root) / "orchestrations"
@@ -750,7 +850,7 @@ print(json.dumps({"type":"turn.completed","thread_id":"parent"}), flush=True)
         self.assertEqual(replacement["status"], "blocked_pending_run")
         other_task = self.root / "other.json"
         other_task.write_text(json.dumps({**task, "owned_paths": ["other"]}))
-        disjoint, _ = runner.execute(self.args("orchestration", role="review", provider="openai", profile="openai-sol", task_file=str(other_task)))
+        disjoint, _ = runner.execute(self.args("orchestration", role="review", provider="openai", profile="openai-astra-medium", task_file=str(other_task)))
         self.assertEqual(disjoint["status"], "provider_error")
         runner.resolve_child_dispatch(Path(args.state_dir), child_path, {"status": "completed"})
         self.assertEqual(runner.read_json(parent_path)["status"], "resolved")
@@ -811,12 +911,12 @@ print(json.dumps({"type":"turn.completed","thread_id":"child"}), flush=True)
         parent_path = runner.orchestration_path(state_dir, self.root, run_id)
         runner.write_json(parent_path, {"status":"running", "workspace":str(self.root),
                                         "owned_paths":["src"], "run_id":run_id})
-        args = self.args("implementation", role="implement", provider="openai", profile="openai-sol")
+        args = self.args("implementation", role="implement", provider="openai", profile="openai-astra-medium")
         external, _ = runner.execute(args)
         self.assertEqual(external["status"], "blocked_pending_run")
         self.assertEqual(external["pending_path"], str(parent_path))
         with self.fixture_cwd():
-            child, _ = runner.dispatch_activity(self.args("implementation", profile="openai-sol",
+            child, _ = runner.dispatch_activity(self.args("implementation", profile="openai-astra-medium",
                                                           parent_run_id=run_id,
                                                           state_dir=os.path.relpath(state_dir, Path.cwd())))
         self.assertEqual(child["status"], "completed")
@@ -824,14 +924,14 @@ print(json.dumps({"type":"turn.completed","thread_id":"child"}), flush=True)
         disjoint_task = self.root / "disjoint.json"
         disjoint_task.write_text(json.dumps({**json.loads(self.task_path.read_text()), "owned_paths":["other"]}))
         disjoint, _ = runner.execute(self.args("implementation", role="implement", provider="openai",
-                                               profile="openai-sol", task_file=str(disjoint_task)))
+                                               profile="openai-astra-medium", task_file=str(disjoint_task)))
         self.assertEqual(disjoint["status"], "completed")
         nested = self.root / "src"
         nested.mkdir(exist_ok=True)
         nested_task = nested / "task.json"
         nested_task.write_text(json.dumps({**json.loads(self.task_path.read_text()), "owned_paths":["nested"]}))
         cross, _ = runner.execute(self.args("implementation", role="implement", provider="openai",
-                                            profile="openai-sol", workspace=str(nested),
+                                            profile="openai-astra-medium", workspace=str(nested),
                                             task_file=str(nested_task)))
         self.assertEqual(cross["status"], "blocked_pending_run")
         resolved = runner.operator_resolve_orchestration(state_dir, self.root, run_id, "CLI confirmed stopped")
@@ -921,7 +1021,7 @@ print(json.dumps({"type":"turn.completed","thread_id":"child"}), flush=True)
         task = json.loads(self.task_path.read_text())
         task["allow_delegation"] = True
         self.task_path.write_text(json.dumps(task))
-        args = self.args("orchestration", role="review", provider="openai", profile="openai-sol")
+        args = self.args("orchestration", role="review", provider="openai", profile="openai-astra-medium")
         original = runner.write_json
         for mode in ("metadata", "timeout"):
             def fail_running(path, data):
@@ -935,7 +1035,7 @@ print(json.dumps({"type":"turn.completed","thread_id":"child"}), flush=True)
             parent_path = Path(result["orchestration_pending_path"])
             self.assertEqual(runner.read_json(parent_path)["status"], "uncertain_exit")
             blocked, _ = runner.execute(self.args("implementation", role="implement", provider="openai",
-                                                  profile="openai-sol"))
+                                                  profile="openai-astra-medium"))
             self.assertEqual(blocked["status"], "blocked_pending_run")
             self.assertEqual(runner.operator_resolve_orchestration(Path(args.state_dir), self.root, parent_path.stem,
                                                                    "process tree and session stopped")["status"], "resolved")
@@ -957,7 +1057,7 @@ print(json.dumps({"type":"turn.completed","thread_id":"parent"}), flush=True)
         runner.write_json(state_dir / "gemini-pending.json",
                           {"status":"uncertain_exit", "workspace":str(self.root), "owned_paths":["src"]})
         blocked, _ = runner.execute(self.args("orchestration", role="review", provider="openai",
-                                              profile="openai-sol"))
+                                              profile="openai-astra-medium"))
         self.assertEqual(blocked["status"], "blocked_pending_run")
         self.assertEqual(blocked["pending_path"], str(state_dir / "gemini-pending.json"))
         self.assertFalse(list(runner.workspace_state_dir(state_dir, self.root).glob("orchestrations/*.json")))
@@ -967,7 +1067,7 @@ print(json.dumps({"type":"turn.completed","thread_id":"parent"}), flush=True)
         other_task = other / "task.json"
         other_task.write_text(json.dumps(task))
         disjoint, _ = runner.execute(self.args("orchestration", role="review", provider="openai",
-                                               profile="openai-sol", workspace=str(other),
+                                               profile="openai-astra-medium", workspace=str(other),
                                                task_file=str(other_task)))
         self.assertEqual(disjoint["status"], "provider_error")
 
@@ -1007,7 +1107,7 @@ if os.environ["FAKE_PARENT_MODE"] == "failed":
             task = workspace / "task.json"
             task.write_text(json.dumps({"objective": "orchestrate", "acceptance_criteria": [], "owned_paths": ["src"],
                                         "validation": [], "instructions_files": [], "allow_delegation": True}))
-            args = self.args("orchestration", role="review", provider="openai", profile="openai-sol",
+            args = self.args("orchestration", role="review", provider="openai", profile="openai-astra-medium",
                              workspace=str(workspace), task_file=str(task))
             with mock.patch.dict(os.environ, {"FAKE_PARENT_MODE": mode}), ThreadPoolExecutor(max_workers=1) as pool:
                 future = pool.submit(runner.execute, args)
@@ -1042,7 +1142,7 @@ if os.environ["FAKE_PARENT_MODE"] == "failed":
 
     def test_structured_thinking_activity_routes_and_capabilities(self):
         chain = runner.activity_routes(self.config, "structured_thinking")
-        self.assertEqual(chain, ["claude-sonnet", "agy-sonnet", "openai-sol", "gemini-neon-high",
+        self.assertEqual(chain, ["claude-sonnet", "agy-sonnet", "openai-astra-medium", "gemini-neon-high",
                                  "gemini-hydrogen", "muse-wonder"])
         self.assertIn("structured_thinking", runner.READ_ACTIVITIES)
         self.assertNotIn("structured_thinking", runner.WRITE_ACTIVITIES)
@@ -1140,7 +1240,7 @@ if os.environ["FAKE_PARENT_MODE"] == "failed":
         helper = self.root / ".gemini" / "config" / "agents" / "framework-reader.md"
         helper.parent.mkdir(parents=True)
         helper.write_bytes((ROOT / "agents/framework-reader.md").read_bytes())
-        for name in ("openai-sol", "claude-opus", "muse-full", "gemini-hydrogen"):
+        for name in ("openai-astra-medium", "claude-opus", "muse-full", "gemini-hydrogen"):
             provider_name, provider = runner.effective_activity_provider(self.config, name)
             # Command construction must not discover the operator's installed CLI.
             provider["executable"] = [sys.executable]
@@ -1176,7 +1276,7 @@ if os.environ["FAKE_PARENT_MODE"] == "failed":
                 runner.validate_gemini_reader({"reader_agent": "framework-reader", "reader_agent_file": str(helper)}, self.root)
 
     def test_openai_orchestration_writable_roots_are_explicit_and_bounded(self):
-        _, provider = runner.effective_activity_provider(self.config, "openai-sol")
+        _, provider = runner.effective_activity_provider(self.config, "openai-astra-medium")
         provider["executable"] = [sys.executable]
         state = self.root / "shared-state"
         cache = self.root / "provider-cache"
@@ -1268,18 +1368,18 @@ if os.environ["FAKE_PARENT_MODE"] == "failed":
                 runner.validate_gemini_reader({**provider, "reader_agent": "other-reader"}, self.root)
 
     def test_account_block_skips_same_provider_and_review_prefers_other(self):
-        self.config["activities"]["implementation"] = ["openai-sol", "openai-luna", "claude-sonnet"]
+        self.config["activities"]["implementation"] = ["openai-astra-medium", "openai-astra-low", "claude-sonnet"]
         self.config_path.write_text(json.dumps(self.config))
         launches = []
         def fake_execute(args):
             launches.append(args.profile)
-            if args.profile == "openai-sol":
+            if args.profile == "openai-astra-medium":
                 return {"status": "fallback_required", "logs": "first"}, 20
             return {"status": "completed", "logs": "second"}, 0
         with mock.patch.object(runner, "execute", side_effect=fake_execute), mock.patch.object(runner, "quota_state", return_value=(None, None)):
             result, code = runner.dispatch_activity(self.args("implementation"))
         self.assertEqual(code, 0)
-        self.assertEqual(launches, ["openai-sol", "claude-sonnet"])
+        self.assertEqual(launches, ["openai-astra-medium", "claude-sonnet"])
         self.assertEqual(result["attempts"][1]["status"], "skipped_account_block")
         launches.clear()
         with mock.patch.object(runner, "execute", side_effect=fake_execute), mock.patch.object(runner, "quota_state", return_value=(None, None)):
@@ -1298,7 +1398,7 @@ if os.environ["FAKE_PARENT_MODE"] == "failed":
         self.assertEqual(len(launches), 1)
 
     def test_auth_failure_skips_all_same_account_profiles(self):
-        self.config["activities"]["implementation"] = ["openai-sol", "openai-luna", "claude-sonnet"]
+        self.config["activities"]["implementation"] = ["openai-astra-medium", "openai-astra-low", "claude-sonnet"]
         self.config_path.write_text(json.dumps(self.config))
         launches = []
         def fake_execute(args):
@@ -1309,11 +1409,11 @@ if os.environ["FAKE_PARENT_MODE"] == "failed":
             return {"status": "completed"}, 0
         with mock.patch.object(runner, "execute", side_effect=fake_execute), mock.patch.object(runner, "quota_state", return_value=(None, None)):
             result, code = runner.dispatch_activity(self.args("implementation"))
-        self.assertEqual((code, launches), (0, ["openai-sol", "claude-sonnet"]))
+        self.assertEqual((code, launches), (0, ["openai-astra-medium", "claude-sonnet"]))
         self.assertEqual(result["attempts"][1]["status"], "skipped_account_block")
 
     def test_revoked_claude_oauth_token_skips_other_claude_profiles(self):
-        self.config["activities"]["implementation"] = ["claude-opus", "claude-sonnet", "openai-sol"]
+        self.config["activities"]["implementation"] = ["claude-opus", "claude-sonnet", "openai-astra-medium"]
         self.config_path.write_text(json.dumps(self.config))
         launches = []
         def fake_execute(args):
@@ -1324,14 +1424,14 @@ if os.environ["FAKE_PARENT_MODE"] == "failed":
             return {"status": "completed"}, 0
         with mock.patch.object(runner, "execute", side_effect=fake_execute), mock.patch.object(runner, "quota_state", return_value=(None, None)):
             result, code = runner.dispatch_activity(self.args("implementation"))
-        self.assertEqual((code, launches), (0, ["claude-opus", "openai-sol"]))
+        self.assertEqual((code, launches), (0, ["claude-opus", "openai-astra-medium"]))
         self.assertEqual(result["attempts"][1]["status"], "skipped_account_block")
         self.assertFalse((self.root / "state" / "claude-quota.json").exists())
         self.assertFalse(runner.account_auth_error({"error": "Model not found", "error_codes": []}))
         self.assertFalse(runner.account_auth_error({"error": "Rate limit exceeded", "error_codes": ["429"]}))
 
     def test_cached_quota_skips_same_provider_and_all_unavailable_is_explicit(self):
-        self.config["activities"]["implementation"] = ["openai-sol", "openai-luna", "claude-sonnet"]
+        self.config["activities"]["implementation"] = ["openai-astra-medium", "openai-astra-low", "claude-sonnet"]
         self.config_path.write_text(json.dumps(self.config))
         blocked_state = {"retry_at": 4102444800}
         with mock.patch.object(runner, "execute") as launch, mock.patch.object(runner, "quota_state", return_value=(blocked_state, None)):
@@ -1346,7 +1446,7 @@ if os.environ["FAKE_PARENT_MODE"] == "failed":
         self.assertEqual(result["attempts"][0]["status"], "state_error")
 
     def test_known_failure_preserves_partial_edit_and_context(self):
-        self.config["activities"]["implementation"] = ["openai-sol", "claude-sonnet"]
+        self.config["activities"]["implementation"] = ["openai-astra-medium", "claude-sonnet"]
         self.config_path.write_text(json.dumps(self.config))
         partial = self.root / "src"
         contexts = []
@@ -1369,11 +1469,11 @@ if os.environ["FAKE_PARENT_MODE"] == "failed":
         self.config_path.write_text(json.dumps(self.config))
         before = self.config_path.read_bytes()
         with mock.patch.object(runner, "direct_windows_codex_command", side_effect=lambda argv, **kwargs: argv), mock.patch.object(runner.subprocess, "Popen") as launch:
-            result, code = runner.dispatch_activity(self.args("planning", profile="openai-sol", dry_run=True))
+            result, code = runner.dispatch_activity(self.args("planning", profile="openai-astra-medium", dry_run=True))
         launch.assert_not_called()
         self.assertEqual((result["status"], code), ("dry_run", 0))
         argv = result["result"]["command"]
-        self.assertIn("gpt-6.1-sol", argv)
+        self.assertIn("gpt-6.3-astra", argv)
         self.assertIn("read-only", argv)
         self.assertEqual(self.config_path.read_bytes(), before)
 
@@ -1658,7 +1758,9 @@ if os.environ["FAKE_PARENT_MODE"] == "failed":
             for activity, chain in config['activities'].items():
                 hydrogen = next(p for p in chain if p in ('gemini-hydrogen', 'gemini-hydrogen-high'))
                 through_hydrogen = chain[:chain.index(hydrogen) + 1]
-                remaining = chain[len(through_hydrogen):]
+                # No limit is recorded for every subscription here, so Muse stays held.
+                remaining = [p for p in chain[len(through_hydrogen):]
+                             if config['profiles'][p]['provider'] != 'muse']
                 self.assertEqual(runner.activity_routes(config, activity), chain)
                 for outcome in ('prior_success', 'hydrogen_success', 'model_error', 'quota', 'timeout',
                                 'cancelled', 'uncertain_exit', 'unresolved_writer'):
@@ -1730,6 +1832,8 @@ if os.environ["FAKE_PARENT_MODE"] == "failed":
         self.assertFalse(list((self.root / "state").glob("*-quota.json")))
 
     def test_active_cached_gemini_account_quota_skips_other_profiles_and_launches_muse(self):
+        self.config["activities"]["implementation"] = ["gemini-hydrogen", "agy-sonnet", "muse-wonder", "claude-sonnet"]
+        runner.write_json(self.config_path, self.config)
         state_dir = Path(self.args("implementation").state_dir)
         state_dir.mkdir(parents=True, exist_ok=True)
         quota_file = state_dir / "gemini-quota.json"

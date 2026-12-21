@@ -103,7 +103,7 @@ class ClaudeHostInstallTests(unittest.TestCase):
         self.assertIn("4. Final answer.", st_role)
         self.assertIn("The earlier sections are committed claims", st_role)
         self.assertEqual(routing["activities"]["structured_thinking"],
-                         ["claude-sonnet", "agy-sonnet", "openai-sol", "gemini-neon-high",
+                         ["claude-sonnet", "agy-sonnet", "openai-astra-medium", "gemini-neon-high",
                           "gemini-hydrogen", "muse-wonder"])
         self.assertIn("Structured thinking protocol for qualifying questions", claude_md)
 
@@ -197,10 +197,10 @@ class ClaudeHostInstallTests(unittest.TestCase):
 
         self.install()
         upgraded = json.loads(path.read_text(encoding="utf-8"))
-        self.assertEqual(upgraded.get("version"), 19)
+        self.assertEqual(upgraded.get("version"), 20)
         self.assertEqual(upgraded["activities"]["implementation"], [
-            "gemini-hydrogen", "muse-wonder", "claude-sonnet", "openai-luna",
-            "gemini-neon-orchestrator", "gemini-neon", "gemini-helium-high"
+            "gemini-hydrogen", "claude-sonnet", "openai-astra-low",
+            "gemini-neon-orchestrator", "gemini-neon", "gemini-helium-high", "muse-wonder"
         ])
 
     def test_config_dir_environment_and_mismatched_home_flags(self):
@@ -278,15 +278,15 @@ class ClaudeRoutingDefaultsTests(unittest.TestCase):
                          "docs_research", "refactor_audit"):
             self.assertEqual(first_provider(activity), "gemini", activity)
 
-    def test_claude_host_implementation_starts_with_hydrogen_and_ends_with_helium(self):
+    def test_claude_host_implementation_starts_with_hydrogen_and_ends_with_muse(self):
         impl_chain = self.config["activities"]["implementation"]
         self.assertEqual(impl_chain, [
-            "gemini-hydrogen", "muse-wonder", "claude-sonnet", "openai-luna",
-            "gemini-neon-orchestrator", "gemini-neon", "gemini-helium-high"
+            "gemini-hydrogen", "claude-sonnet", "openai-astra-low",
+            "gemini-neon-orchestrator", "gemini-neon", "gemini-helium-high", "muse-wonder"
         ])
         h_prof = self.config["profiles"][impl_chain[0]]
-        orch_prof = self.config["profiles"][impl_chain[-3]]
-        n_prof = self.config["profiles"][impl_chain[-2]]
+        orch_prof = self.config["profiles"][impl_chain[-4]]
+        n_prof = self.config["profiles"][impl_chain[-3]]
         self.assertEqual((h_prof["provider"], h_prof["model"], h_prof["effort"]),
                          ("gemini", "gemini-4-hydrogen-medium", "medium"))
         self.assertEqual(self.config["providers"]["gemini"]["model"], "gemini-4-hydrogen-medium")

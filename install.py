@@ -38,7 +38,25 @@ SHARED_SKILLS = ('jev-search', 'jev-review')
 ROOT_PLACEHOLDERS = ('{{CODEX_ROOT}}', '{{CLAUDE_ROOT}}')
 MANIFEST = 'agent-framework/install-manifest.json'
 ROUTING_EXAMPLE = 'routing.example.json'
-ROUTING_VERSION = 19
+ROUTING_VERSION = 20
+# Antigravity's catalog has its own model IDs and is not part of this upgrade.
+CLAUDE_V20_MODEL_UPGRADES = {
+    'claude-opus-5-5': 'claude-opus-5-6',
+    'claude-sonnet-5-5': 'claude-sonnet-5-6',
+}
+# v20 also moved every packaged OpenAI route to one model, so the profile names
+# now describe effort. Frozen definitions identify untouched saved profiles.
+RETIRED_OPENAI_PROFILES = {
+    'openai-sol': {'provider': 'openai', 'model': 'gpt-6.1-sol', 'effort': 'medium'},
+    'openai-sol-high': {'provider': 'openai', 'model': 'gpt-6.1-sol', 'effort': 'high'},
+    'openai-luna': {'provider': 'openai', 'model': 'gpt-6-luna', 'effort': 'medium'},
+}
+OPENAI_V20_RENAMES = {
+    'openai-sol': 'openai-astra-medium',
+    'openai-sol-high': 'openai-astra',
+    'openai-luna': 'openai-astra-low',
+}
+DIRECT_CLAUDE_PROFILES = ('claude-opus', 'claude-opus-high', 'claude-sonnet', 'claude-sonnet-high')
 HOSTS = {
     # Codex keeps its historical layout and behaviour byte for byte.
     'codex': {'label': 'Codex', 'env': 'CODEX_HOME', 'default_dir': '.codex',
@@ -364,6 +382,13 @@ def retired_gemini_profile(profile):
             retired_antigravity_model(profile.get('model')))
 
 
+def upgrade_direct_claude_model(entry):
+    """Move a packaged 5.5 pin to 5.6, leaving aliases and custom models alone."""
+    model = entry.get('model')
+    if isinstance(model, str):
+        entry['model'] = CLAUDE_V20_MODEL_UPGRADES.get(model, model)
+
+
 def migrate_activity_defaults(config, example, target_version, *, claude_host=False):
     """Promote only recognized packaged chains with untouched relevant selections.
 
@@ -372,7 +397,7 @@ def migrate_activity_defaults(config, example, target_version, *, claude_host=Fa
     Legacy Gemini pins remain authoritative for routine implementation as well.
     """
     profiles, activities = config['profiles'], config['activities']
-    defaults = {**RETIRED_GEMINI_PROFILES, **example['profiles']}
+    defaults = {**RETIRED_GEMINI_PROFILES, **RETIRED_OPENAI_PROFILES, **example['profiles']}
     previous = (CLAUDE_PRE_HYDROGEN_DEFAULTS if claude_host else V12_ACTIVITY_DEFAULTS)
     accumulated = CLAUDE_V13_ACTIVITY_DEFAULTS if claude_host else V13_ACTIVITY_DEFAULTS
     v17 = CLAUDE_V17_ACTIVITY_DEFAULTS if claude_host else V17_ACTIVITY_DEFAULTS
@@ -406,6 +431,11 @@ def migrate_activity_defaults(config, example, target_version, *, claude_host=Fa
 
     def enabled(profile):
         saved = profiles.get(profile, defaults.get(profile))
+        if profile not in profiles:
+            # A disabled Sol or Luna profile also opts out of its replacement.
+            for old, new in OPENAI_V20_RENAMES.items():
+                if new == profile and isinstance(profiles.get(old), dict):
+                    saved = profiles[old]
         # Leave malformed profiles for registry validation to diagnose.
         return not isinstance(saved, dict) or saved.get('enabled', True)
 
@@ -426,9 +456,14 @@ def migrate_activity_defaults(config, example, target_version, *, claude_host=Fa
             continue
         old = snapshot.get(name, replacement)
         prior_default = v17.get(name, replacement)
-        if target_version == 19:
+        if 19 <= target_version <= ROUTING_VERSION:
             # Rebuild missing activities without reviving a repurposed old name.
             old = prior_default = [p for p in prior_default if p not in RETIRED_GEMINI_PROFILES]
+        if missing:
+            # Judge a rebuilt chain by the renamed profile unless the old one is saved.
+            old, prior_default = (
+                list(dict.fromkeys(OPENAI_V20_RENAMES.get(p, p) if p not in profiles else p for p in chain))
+                for chain in (old, prior_default))
         # Check the full historical v18 route for alterations before promoting
         # older stock chains. The saved v18 chains themselves need only pruning.
         compared = [*v18.get(name, []), *replacement] if target_version < 19 else replacement
@@ -456,6 +491,37 @@ def migrate_activity_defaults(config, example, target_version, *, claude_host=Fa
                          not retired_gemini_profile(profiles.get(profile, defaults.get(profile)))]
         if candidate or not missing:
             activities[name] = copy.deepcopy(candidate)
+
+
+def rename_openai_routes(config, default_profiles, target_version):
+    """Move untouched Sol and Luna routes to Astra, keeping customized ones."""
+    profiles, activities = config['profiles'], config['activities']
+
+    def stock(name, reference):
+        saved = profiles.get(name, reference)
+        return isinstance(saved, dict) and (
+            {'effort': 'medium', 'enabled': True, **saved} == {'effort': 'medium', 'enabled': True, **reference})
+
+    renames = {}
+    if target_version <= ROUTING_VERSION:
+        for old, new in OPENAI_V20_RENAMES.items():
+            # A definition saved at v20 or later is the operator's own.
+            if old in profiles and target_version >= 20:
+                continue
+            if (new in default_profiles and stock(old, RETIRED_OPENAI_PROFILES[old]) and
+                    stock(new, default_profiles[new])):
+                renames[old] = new
+    for name, chain in activities.items():
+        # Leave malformed chains intact for the registry validator.
+        if (not isinstance(chain, list) or not all(isinstance(profile, str) for profile in chain) or
+                len(chain) != len(set(chain))):
+            continue
+        activities[name] = chain = list(dict.fromkeys(renames.get(profile, profile) for profile in chain))
+        for profile in chain:
+            if profile in RETIRED_OPENAI_PROFILES:
+                profiles.setdefault(profile, copy.deepcopy(RETIRED_OPENAI_PROFILES[profile]))
+    for old in renames:
+        profiles.pop(old, None)
 
 
 def retire_gemini_routes(config):
@@ -569,9 +635,13 @@ def resolve_routing(source, root, gemini_override=None, claude_override=None, re
         if entry is None and preserving:
             default_entry = source_defaults.get(provider, {
                 'executable': command,
-                'model': {'gemini': GEMINI_IMPLEMENT_MODEL, 'claude': 'claude-opus-5-5', 'muse': 'muse-wonder-1.0', 'openai': 'gpt-6.1-sol', 'inception': 'mercury-3'}[provider]
+                'model': {'gemini': GEMINI_IMPLEMENT_MODEL, 'claude': 'claude-opus-5-6', 'muse': 'muse-wonder-1.0', 'openai': 'gpt-6.3-astra', 'inception': 'mercury-3'}[provider]
             })
             entry = copy.deepcopy(default_entry)
+            if provider == 'muse':
+                # Billing and priority are choices for the saved file's owner.
+                for key in ('auth_mode', 'last_resort'):
+                    entry.pop(key, None)
             config['providers'][provider] = entry
             if override is None:
                 discovered = shutil.which(command)
@@ -584,7 +654,9 @@ def resolve_routing(source, root, gemini_override=None, claude_override=None, re
 
         if preserving and provider == 'muse' and isinstance(entry, dict):
             for key, value in source_defaults.get('muse', {}).items():
-                if key != 'profiles':
+                # Never move a saved stored login to pay-as-you-go billing, or
+                # change when an existing setup reaches Muse.
+                if key not in ('profiles', 'auth_mode', 'last_resort'):
                     entry.setdefault(key, copy.deepcopy(value))
             merge_muse_profiles(entry, source_defaults)
         if preserving and provider == 'gemini' and isinstance(entry, dict):
@@ -661,6 +733,11 @@ def resolve_routing(source, root, gemini_override=None, claude_override=None, re
         if (target_version < 8 and isinstance(claude, dict) and
                 claude.get('model') == 'claude-opus-5'):
             claude['model'] = 'claude-opus-5-5'
+        if target_version < 20 and isinstance(claude, dict):
+            upgrade_direct_claude_model(claude)
+        openai = config['providers'].get('openai')
+        if target_version < 20 and isinstance(openai, dict) and openai.get('model') == 'gpt-6.1-sol':
+            openai['model'] = 'gpt-6.3-astra'
         # v9 retires DeepSeek from active routing and defaults.
         # Pre-v9 upgrades remove the legacy providers.deepseek entry
         # while preserving other custom provider settings or state.
@@ -686,6 +763,16 @@ def resolve_routing(source, root, gemini_override=None, claude_override=None, re
     activities = config.setdefault('activities', {})
     if not isinstance(profiles, dict) or not isinstance(activities, dict):
         raise PreflightError('Routing profiles and activities must be objects.')
+    # Upgrade packaged direct Claude pins before comparing saved profiles with
+    # the current defaults, so stock profiles are not mistaken for custom ones.
+    if preserving and target_version < 20:
+        for name in DIRECT_CLAUDE_PROFILES:
+            profile = profiles.get(name)
+            if isinstance(profile, dict) and profile.get('provider') == 'claude':
+                upgrade_direct_claude_model(profile)
+        astra = profiles.get('openai-astra')
+        if isinstance(astra, dict) and astra.get('provider') == 'openai' and astra.get('model') == 'gpt-6-astra':
+            astra['model'] = 'gpt-6.3-astra'
     # Normalize the legacy pin before using it to infer a missing activity or
     # carrying an older provider selection forward into the profile registry.
     if preserving and target_version < 19:
@@ -700,7 +787,7 @@ def resolve_routing(source, root, gemini_override=None, claude_override=None, re
                 if provider == 'gemini' and entry['model'] == GEMINI_IMPLEMENT_MODEL:
                     continue
                 source_entry = source_defaults.get(provider, {})
-                reference = RETIRED_GEMINI_PROFILES['gemini-flash'] if provider == 'gemini' else default_profiles[profile_name]
+                reference = RETIRED_GEMINI_PROFILES['gemini-flash'] if provider == 'gemini' else {**default_profiles, **RETIRED_OPENAI_PROFILES}[profile_name]
                 profile = copy.deepcopy(reference)
                 if provider == 'gemini' or entry.get('model') != source_entry.get('model'):
                     profile['model'] = entry['model']
@@ -713,12 +800,13 @@ def resolve_routing(source, root, gemini_override=None, claude_override=None, re
                 profiles[new] = {'provider': 'muse', **copy.deepcopy(muse_profiles[old])}
     if preserving:
         migrate_activity_defaults(config, example, target_version, claude_host=routing_overlay is not None)
-    # At v19 a missing unused default can be a profile we retired on upgrade.
+        rename_openai_routes(config, default_profiles, target_version)
+    # From v19 a missing unused default can be a profile we retired on upgrade.
     # Keep it absent on reinstall, while still filling a referenced stock key.
     referenced = {profile for chain in activities.values() if isinstance(chain, list)
                   for profile in chain if isinstance(profile, str)}
     for name, value in default_profiles.items():
-        if not preserving or target_version != ROUTING_VERSION or name in referenced:
+        if not preserving or not 19 <= target_version <= ROUTING_VERSION or name in referenced:
             profiles.setdefault(name, copy.deepcopy(value))
     if not preserving:
         for name, value in default_activities.items():

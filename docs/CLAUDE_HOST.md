@@ -35,10 +35,10 @@ Dispatch needs the signed-in CLIs, so it works from Claude Code on the machine w
 - Routine implementation still starts on Hydrogen Medium. Use `--activity implementation --profile gemini-helium-high` to try Helium High directly. It is the last fallback in that chain.
 - Pin `gemini-neon-orchestrator` on any of the three implementation activities for Neon planning with the configured Antigravity executor.
 - Muse Wonder Full leads complex implementation, long-horizon implementation and test design. Neon High runs second for complex implementation and test design and third for long-horizon implementation.
-- Independent and security review start on Codex Sol, so Claude-authored work is reviewed by another vendor by default; set `review.author_provider` to `claude` for work done in the Claude session and the dispatcher moves Claude profiles to the back.
+- Independent and security review start on Codex Astra, so Claude-authored work is reviewed by another vendor by default; set `review.author_provider` to `claude` for work done in the Claude session and the dispatcher moves Claude profiles to the back.
 - Delegated planning starts on standalone Neon High. Framework orchestration starts on Claude Opus.
-- Structured thinking tries Claude Sonnet, Antigravity Sonnet, Codex Sol, Neon High, Hydrogen Medium and Muse Wonder. The native structured thinker runs in-session on Sonnet.
-- Deep review starts on Claude Opus high, then Astra, which may not be available on every ChatGPT plan.
+- Structured thinking tries Claude Sonnet, Antigravity Sonnet, Codex Astra, Neon High, Hydrogen Medium and Muse Wonder. The native structured thinker runs in-session on Sonnet.
+- Deep review starts on Claude Opus high, then Codex Astra high, which may not be available on every ChatGPT plan.
 
 Edit the activity chains in the installed `routing.json` to customize the order. Routing v19 retires Flash and Argon while preserving the other priorities. The legacy Gemini implementation command selects Hydrogen Medium. Helium, Neon, Orchestrator (Neon) and Hydrogen use the existing Gemini Models quota record. Antigravity Claude has a separate allowance. The installer preserves historical quota evidence. Unknown models and account-wide limits follow the standard quota rules. A settled model error can advance after the writer releases its claim. An unresolved writer blocks fallback.
 

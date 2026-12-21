@@ -1,7 +1,7 @@
 name = "verifier"
 description = "Conditional verification agent for substantial independent checks without changing source behavior."
-model = "gpt-6-luna"
-model_reasoning_effort = "medium"
+model = "gpt-6.3-astra"
+model_reasoning_effort = "low"
 sandbox_mode = "workspace-write"
 developer_instructions = """
 When selected by the parent, verify the assigned scope in fresh context. Worker claims alone are not test evidence.

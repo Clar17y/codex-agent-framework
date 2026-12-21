@@ -1,6 +1,6 @@
 name = "structured_thinker"
 description = "Advisory role for questions involving judgment, design choices, advice, recommendations, or an answer depending on correct premises; exclude mechanical retrieval such as file searches, grep, fetches and lookups."
-model = "gpt-6.1-sol"
+model = "gpt-6.3-astra"
 model_reasoning_effort = "medium"
 sandbox_mode = "read-only"
 developer_instructions = """

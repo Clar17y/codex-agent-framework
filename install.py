@@ -638,6 +638,10 @@ def resolve_routing(source, root, gemini_override=None, claude_override=None, re
                 'model': {'gemini': GEMINI_IMPLEMENT_MODEL, 'claude': 'claude-opus-5-6', 'muse': 'muse-wonder-1.0', 'openai': 'gpt-6.3-astra', 'inception': 'mercury-3'}[provider]
             })
             entry = copy.deepcopy(default_entry)
+            if provider == 'muse':
+                # Billing and priority are choices for the saved file's owner.
+                for key in ('auth_mode', 'last_resort'):
+                    entry.pop(key, None)
             config['providers'][provider] = entry
             if override is None:
                 discovered = shutil.which(command)

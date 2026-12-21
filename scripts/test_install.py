@@ -2642,6 +2642,16 @@ class TestInstallFramework(unittest.TestCase):
                 muse = resolve_routing(self.source_root, self.dest_root)['providers']['muse']
                 self.assertNotIn('auth_mode', muse)
                 self.assertNotIn('last_resort', muse)
+        for version in (8, 9, 19, 20):
+            with self.subTest(version=version, muse='absent'):
+                saved = json.loads(json.dumps(fresh))
+                saved['version'] = version
+                saved['providers'].pop('muse')
+                path.write_text(json.dumps(saved), encoding='utf-8')
+                muse = resolve_routing(self.source_root, self.dest_root)['providers']['muse']
+                self.assertEqual(muse['model'], fresh['providers']['muse']['model'])
+                self.assertNotIn('auth_mode', muse)
+                self.assertNotIn('last_resort', muse)
 
     def test_v17_migration_compares_effective_model_efforts(self):
         source = self.source_root / 'routing.example.json'

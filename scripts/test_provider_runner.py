@@ -857,6 +857,22 @@ class ProviderTests(unittest.TestCase):
         self.assertEqual((result["status"], code), ("completed", 0))
         self.assertEqual(result["progress_error"], "stderr closed")
 
+    def test_terminal_progress_is_relayed_when_child_finishes_before_first_read(self):
+        event = {"event": "result", "result": {"status": "SUCCESS", "response": "Done"}}
+        self.fake.write_text(f"import json\nprint(json.dumps({event!r}), flush=True)\n", encoding="utf-8")
+        real_popen = subprocess.Popen
+
+        def finished_popen(*args, **kwargs):
+            process = real_popen(*args, **kwargs)
+            process.wait(timeout=30)
+            return process
+
+        with mock.patch.object(runner.subprocess, "Popen", side_effect=finished_popen), \
+                mock.patch.object(runner, "emit_gemini_progress") as emit:
+            result, code = self.run_provider()
+        self.assertEqual((result["status"], code), ("completed", 0))
+        self.assertEqual(emit.call_count, 1)
+
     def test_progress_relay_is_throttled_but_terminal_is_always_emitted(self):
         state = runner.new_gemini_progress_state()
         active = {"stream_event_count": 1, "completed_step_count": 0,

@@ -3193,8 +3193,11 @@ def execute(args):
                         write_json(pending_path, {"status": "running", "workspace": str(workspace), "owned_paths": owned_paths, "logs": str(output), "pid": process.pid, "provider": provider_name, **muse_meta,
                                                   "started_at": started_wall, "soft_timeout_seconds": timeout, "termination_grace_seconds": termination_grace})
                         release_claim_lock()
-                    progress_snapshot, _ = safe_refresh_progress(
+                    progress_snapshot, new_events = safe_refresh_progress(
                         result, output, stream_state, started_wall, started_monotonic)
+                    if new_events:
+                        # A fast child can finish before this first read.
+                        maybe_emit_progress(result, stream_state, progress_snapshot)
                     if heartbeat_seconds:
                         safe_heartbeat(result, output, provider_name, provider, process, "running",
                                        started_wall, started_monotonic, progress_snapshot)
